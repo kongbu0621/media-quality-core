@@ -6,7 +6,8 @@ import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { decimal, hash, imageSpec, isHash, stream } from './model.js'
 import type { Inspection, Options } from './model.js'
-import { run, damaged, decode, imageBoundary, inputArgs } from './process.js'
+import { run, damaged, decode, inputArgs } from './process.js'
+import { imageBoundary } from './image.js'
 export type * from './model.js'
 export { check, type Constraints } from './check.js'
 
@@ -95,7 +96,7 @@ async function analyze(
       report.streamInventory[0]?.codec === spec.codec &&
       report.checkedStreams[0]?.frames === 1
     ) {
-      if (!(await imageBoundary(file, spec.codec, report.byteLength!)))
+      if (!(await imageBoundary(file, report.streamInventory[0], report.byteLength!, signal)))
         return { ...report, reason: 'IMAGE_BOUNDARY' }
       report.imageIntegrity = spec.integrity
     }
@@ -154,7 +155,16 @@ export function createInspector(maxEntries = 16) {
       inputSha256: null,
       byteLength: null,
       tools: { ffmpeg: null, ffprobe: null },
-      configDigest: hash({ inspector, mode, sampleMs, streams, strict: true, imageIntegrity: 2, timeout }),
+      configDigest: hash({
+        inspector,
+        mode,
+        sampleMs,
+        streams,
+        strict: true,
+        imageIntegrity: 3,
+        displayMatrix: 1,
+        timeout,
+      }),
       toolchainDigest: hash(null),
       mode,
       sampleMs,

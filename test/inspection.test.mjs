@@ -502,3 +502,203 @@ else if (process.argv.includes('0:0')) {
     }
   }
 )
+
+function still(name, codec, source = 'testsrc2=s=160x120') {
+  return readFileSync(
+    make(name, '-f', 'lavfi', '-i', source, '-frames:v', '1', '-c:v', codec, '-threads', '1')
+  )
+}
+async function inspectBytes(name, data, pool = createInspector()) {
+  const path = file(name)
+  writeFileSync(path, data)
+  return pool.inspect(path)
+}
+
+test('a WebP needs one image and complete padded chunks even when the outer length matches', async () => {
+  const data = still('source.webp', 'libwebp')
+  assert.equal(data.toString('ascii', 12, 16), 'VP8 ')
+  const append = (chunk) => {
+    const riff = Buffer.concat([data, chunk])
+    riff.writeUInt32LE(riff.length - 8, 4)
+    return riff
+  }
+  const pool = createInspector()
+  const odd = Buffer.from([84, 69, 83, 84, 1, 0, 0, 0, 42, 0])
+  const badSize = Buffer.from(data)
+  badSize.writeUInt32LE(data.readUInt32LE(16) - 8, 16)
+  const broken = [
+    append(data.subarray(12)),
+    append(odd.subarray(0, 4)),
+    append(odd.subarray(0, 8)),
+    append(odd.subarray(0, 9)),
+    append(Buffer.from('ANIM\x06\0\0\0\0\0\0\0\0\0')),
+    badSize,
+  ]
+  for (const [i, b] of broken.entries()) {
+    const r = await inspectBytes('bad-chunks-' + i, b, pool)
+    assert.notEqual(r.status, 'COMPLETE', String(i))
+    assert.equal(r.imageIntegrity, undefined)
+    assert.notEqual(check(r, { role: 'COVER' }).state, 'ALLOW')
+  }
+  assert.equal(pool.stats().cached, 0)
+  const padded = await inspectBytes('extra-chunk', append(odd))
+  assert.equal(check(padded, { role: 'COVER' }).state, 'ALLOW')
+})
+
+test('transparent WebP canvas and animation flags agree with a single decoded image', async () => {
+  const data = still('transparent.webp', 'libwebp', 'color=c=red@0.5:s=160x120,format=rgba')
+  assert.equal(data.toString('ascii', 12, 16), 'VP8X')
+  assert.equal(check(await inspectBytes('alpha', data)).state, 'ALLOW')
+  for (const [pos, mask] of [
+    [20, 2],
+    [24, 4],
+    [27, 1],
+  ]) {
+    const changed = Buffer.from(data)
+    changed[pos] ^= mask
+    const r = await inspectBytes('canvas-' + pos, changed)
+    assert.notEqual(r.status, 'COMPLETE')
+    assert.notEqual(check(r, { role: 'COVER' }).state, 'ALLOW')
+  }
+})
+
+test('JPEG must end at the first actual EOI, ignoring marker bytes in a length-delimited comment', async () => {
+  const data = still('source.jpg', 'mjpeg')
+  const comment = Buffer.from([255, 254, 0, 6, 255, 217, 255, 216])
+  const tagged = Buffer.concat([data.subarray(0, 2), comment, data.subarray(2)])
+  assert.equal(check(await inspectBytes('tagged', tagged), { role: 'COVER' }).state, 'ALLOW')
+  for (const extra of [Buffer.from([255, 217]), Buffer.from([0, 1, 2, 255, 217])]) {
+    const r = await inspectBytes('extra-eoi', Buffer.concat([data, extra]))
+    assert.notEqual(r.status, 'COMPLETE')
+    assert.notEqual(check(r, { role: 'COVER' }).state, 'ALLOW')
+  }
+})
+
+test('a weaker image check cannot stand in for the new one or become a video by changing format', async () => {
+  for (const [ext, codec, legacy] of [
+    ['jpg', 'mjpeg', 'JPEG_EOI'],
+    ['webp', 'libwebp', 'WEBP_RIFF_SIZE'],
+  ]) {
+    const r = await inspectBytes('strong-' + ext, still('strong.' + ext, codec))
+    assert.equal(check(r).state, 'ALLOW')
+    assert.equal(check({ ...r, imageIntegrity: legacy }).issues[0]?.code, 'IMAGE_RECHECK_REQUIRED')
+    assert.equal(check({ ...r, format: 'mp4' }, { role: 'VIDEO' }).state, 'UNRESOLVED')
+  }
+})
+
+test('rounded probe angles cannot establish exact display dimensions', async () => {
+  for (const angle of ['0.3', '90.1', '-0.3']) {
+    const path = make('angle-' + angle + '.mp4', '-display_rotation', angle, '-i', ok, '-an', '-c:v', 'copy')
+    const r = await inspect(path)
+    assert.equal(r.status, 'COMPLETE')
+    const s = r.streamInventory[0]
+    assert.deepEqual([s.rotation, s.displayWidth, s.displayHeight], [null, null, null])
+    assert.equal(check(r, { primary: 0, geometry: 'DISPLAY', maxWidth: 320 }).state, 'UNRESOLVED')
+    assert.equal(check(r, { primary: 0, geometry: 'ENCODED', maxWidth: 320 }).state, 'ALLOW')
+  }
+})
+
+test('an unreadable final input or a cancelled scan cannot impose stale limits', async () => {
+  const path = file('removed.mp4'),
+    pool = createInspector()
+  writeFileSync(path, bytes)
+  const pending = pool.inspect(path)
+  await untilActive(pool)
+  rmSync(path)
+  const lost = await pending
+  assert.equal(lost.reason, 'READ_FAILED')
+  assert.equal(lost.checkedStreams.length, 2)
+  assert.equal(pool.stats().cached, 0)
+  const limits = {
+    primary: 0,
+    geometry: 'ENCODED',
+    maxWidth: 1,
+    duration: { basis: 'PRIMARY_VIDEO', numerator: '1', denominator: '1' },
+  }
+  for (const r of [lost, { ...fixture, status: 'CANCELLED', reason: 'ABORTED' }]) {
+    const result = check(r, limits)
+    assert.equal(result.state, 'UNRESOLVED')
+    assert.ok(result.issues.every((i) => i.state === 'UNRESOLVED'))
+  }
+  writeFileSync(path, bytes)
+  assert.equal(check(await pool.inspect(path), limits).state, 'BLOCK')
+})
+
+test('a baseline JPEG with an intact EOI still needs enough data to finish its final block', async () => {
+  const data = still('entropy.jpg', 'mjpeg', 'testsrc2=s=320x240')
+  assert.equal(data.readUInt16BE(data.length - 2), 0xffd9)
+  assert.equal(check(await inspectBytes('all-blocks', data)).state, 'ALLOW')
+  const lost = Buffer.concat([data.subarray(0, -3), data.subarray(-2)])
+  const r = await inspectBytes('short-scan', lost)
+  assert.notEqual(r.status, 'COMPLETE')
+  assert.notEqual(check(r, { role: 'COVER' }).state, 'ALLOW')
+})
+
+test('JPEG restart markers separate complete intervals in sequence', async () => {
+  // Two 8x8 grayscale blocks. Each uses a one-bit DC zero, one-bit end of
+  // block and six alignment bits. The restart interval is one block.
+  const table = [1, ...Array(16).fill(0)]
+  const header = Buffer.from([
+    255,
+    216, // SOI
+    255,
+    219,
+    0,
+    67,
+    0,
+    ...Array(64).fill(1), // quantization
+    255,
+    192,
+    0,
+    11,
+    8,
+    0,
+    8,
+    0,
+    16,
+    1,
+    1,
+    17,
+    0, // SOF0
+    255,
+    196,
+    0,
+    38,
+    0,
+    ...table,
+    16,
+    ...table, // DC and AC Huffman tables
+    255,
+    221,
+    0,
+    4,
+    0,
+    1, // DRI
+    255,
+    218,
+    0,
+    8,
+    1,
+    1,
+    0,
+    0,
+    63,
+    0, // SOS
+  ])
+  const run = async (...scan) => {
+    const r = await inspectBytes('interval', Buffer.concat([header, Buffer.from([...scan, 255, 217])]))
+    return check(r, { role: 'COVER' }).state
+  }
+  assert.equal(await run(63, 255, 208, 63), 'ALLOW')
+  assert.notEqual(await run(63, 255, 209, 63), 'ALLOW')
+  assert.notEqual(await run(63, 255, 208), 'ALLOW')
+  assert.notEqual(await run(63, 255, 208, 63, 63), 'ALLOW')
+})
+
+test('older display measurements need rechecking only for display constraints', async () => {
+  const legacy = JSON.parse(JSON.stringify(await inspect(rotated)))
+  delete legacy.streamInventory[0].displayTransformVerified
+  assert.equal(check(legacy, { primary: 0, maxWidth: 240, geometry: 'DISPLAY' }).state, 'UNRESOLVED')
+  assert.equal(check(legacy, { primary: 0, maxWidth: 320, geometry: 'ENCODED' }).state, 'ALLOW')
+  assert.equal(check(legacy).state, 'ALLOW')
+})

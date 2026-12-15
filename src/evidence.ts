@@ -80,6 +80,7 @@ export function dimension(row: Stream | undefined, width: boolean, geometry?: 'E
   if (geometry === 'ENCODED') return width ? row.width : row.height
   if (
     geometry !== 'DISPLAY' ||
+    row.displayTransformVerified !== true ||
     row.pixelAspect !== '1:1' ||
     row.rotation === null ||
     ![0, 90, 180, 270].includes(row.rotation)

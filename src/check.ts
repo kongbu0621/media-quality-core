@@ -69,11 +69,15 @@ export function check(r: Inspection, c: Constraints = {}) {
     (c.expected === undefined ||
       (record(c.expected) && r.inputSha256 === c.expected.sha256 && r.byteLength === c.expected.byteLength))
   if (!bound) issue('inputSha256', 'BINDING')
+  // A cancelled scan or failed final read never establishes that the file
+  // still matches the snapshot. Preserve its observations as diagnostics.
+  const usable =
+    bound && r.status !== 'CANCELLED' && !['ABORTED', 'INPUT_CHANGED', 'READ_FAILED'].includes(r.reason)
   if (r?.status !== 'COMPLETE' || r.mode !== 'FULL' || r.inventoryComplete !== true)
     issue(
       'status',
       r?.status === 'COMPLETE' ? 'NOT_FULL' : text(r?.reason) ? r.reason : 'INVALID_REPORT',
-      bound && r.status === 'INVALID'
+      usable && r.status === 'INVALID'
     )
   if (!complete) issue('streamInventory', 'STREAM_SET')
   if (
@@ -90,8 +94,7 @@ export function check(r: Inspection, c: Constraints = {}) {
   )
     issue('report', 'CONFLICTING_REPORT')
 
-  // A stale report cannot establish a violation for the selected file.
-  if (bound && r.reason !== 'INPUT_CHANGED') {
+  if (usable) {
     const video = streams.filter((s) => s?.kind === 'video' && s.attached === false)
     const spec = imageSpec(r.format)
     if (spec) {
@@ -109,7 +112,12 @@ export function check(r: Inspection, c: Constraints = {}) {
       else if (r.status === 'COMPLETE' && r.mode === 'FULL' && r.imageIntegrity !== spec.integrity)
         issue('imageIntegrity', 'IMAGE_RECHECK_REQUIRED')
       if (c.role === 'VIDEO') issue('format', 'UNEXPECTED_MEDIA')
-    } else if (c.role === 'COVER' || !videoFormat(r.format) || !video.length)
+    } else if (
+      c.role === 'COVER' ||
+      r.imageIntegrity !== undefined ||
+      !videoFormat(r.format) ||
+      !video.length
+    )
       issue('format', 'UNEXPECTED_MEDIA')
 
     if (c.requireAudio === true && !streams.some((s) => s?.kind === 'audio'))

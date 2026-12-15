@@ -28,6 +28,8 @@ export interface Stream {
   height: number | null
   displayWidth: number | null
   displayHeight: number | null
+  /** Absent on older reports that only used ffprobe's rounded angle. */
+  displayTransformVerified?: true
   rotation: number | null
   pixelAspect: string | null
   timeBase: string | null
@@ -63,7 +65,7 @@ export interface Inspection {
   containerDuration: Time | null
   format: string | null
   /** Present only after the matching FULL single-image checks succeeded. */
-  imageIntegrity?: 'PNG_CRC_IEND' | 'JPEG_EOI' | 'WEBP_RIFF_SIZE'
+  imageIntegrity?: 'PNG_CRC_IEND' | 'JPEG_SCAN' | 'WEBP_CHUNKS' | 'JPEG_EOI' | 'WEBP_RIFF_SIZE'
   /** No loudness analysis is performed. */
   audioSignal: 'UNKNOWN'
 }
@@ -72,8 +74,8 @@ export const isHash = (s: unknown): s is string => typeof s === 'string' && /^[a
 
 const images = new Map<string, { codec: string; integrity: NonNullable<Inspection['imageIntegrity']> }>([
   ['png_pipe', { codec: 'png', integrity: 'PNG_CRC_IEND' }],
-  ['jpeg_pipe', { codec: 'mjpeg', integrity: 'JPEG_EOI' }],
-  ['webp_pipe', { codec: 'webp', integrity: 'WEBP_RIFF_SIZE' }],
+  ['jpeg_pipe', { codec: 'mjpeg', integrity: 'JPEG_SCAN' }],
+  ['webp_pipe', { codec: 'webp', integrity: 'WEBP_CHUNKS' }],
 ])
 const videos = [['mov', 'mp4', 'm4a', '3gp', '3g2', 'mj2'], ['matroska', 'webm'], ['avi'], ['mpegts']]
 // Keep tool input formats and the report validator in sync.
@@ -131,16 +133,40 @@ type ProbeStream = {
   duration_ts?: unknown
   nb_frames?: unknown
 }
+// ffprobe can round a non-orthogonal rotation to an integer. Confirm the
+// actual transform before using it to compute exact display dimensions.
+// The two translation entries do not change the size of the picture.
+function displayRotation(row: ProbeStream) {
+  const transforms =
+    row.side_data_list?.filter((s) => s.rotation !== undefined || s.displaymatrix !== undefined) ?? []
+  if (transforms.length > 1) return null
+  const transform = transforms[0]
+  const angle = transform ? transform.rotation : Number(row.tags?.rotate ?? 0)
+  if (angle === undefined || !Number.isInteger(angle) || angle % 90 !== 0) return null
+  const rotation = ((angle % 360) + 360) % 360
+  if (!transform) return rotation
+  const matrix = transform.displaymatrix
+  if (typeof matrix !== 'string') return null
+  const lines = matrix.trim().split(/\r?\n/)
+  if (lines.length !== 3) return null
+  const values = lines.flatMap((line) => {
+    const match = /^\s*\d+:\s*(-?\d+)\s+(-?\d+)\s+(-?\d+)\s*$/.exec(line)
+    return match ? match.slice(1).map(Number) : []
+  })
+  if (values.length !== 9) return null
+  const [a, b, u, c, d, v, , , w] = values
+  const cos = rotation === 0 ? 65536 : rotation === 180 ? -65536 : 0
+  const sin = rotation === 90 ? 65536 : rotation === 270 ? -65536 : 0
+  return a === cos && b === -sin && c === sin && d === cos && u === 0 && v === 0 && w === 1073741824
+    ? rotation
+    : null
+}
+
 export function stream(row: ProbeStream): Stream {
   if (!Number.isSafeInteger(row.index) || row.index < 0) throw Error('BAD_INDEX')
   const width = size(row.width),
     height = size(row.height)
-  const transforms = row.side_data_list?.filter((s) => s.rotation !== undefined || s.displaymatrix) ?? []
-  const angle = transforms.length ? transforms[0]?.rotation : Number(row.tags?.rotate ?? 0)
-  const rotation =
-    angle !== undefined && transforms.length < 2 && Number.isInteger(angle) && angle % 90 === 0
-      ? ((angle % 360) + 360) % 360
-      : null
+  const rotation = displayRotation(row)
   const pixelAspect = row.sample_aspect_ratio ?? null
   // Only a square-pixel, unambiguous quarter turn has an exact integer display size here.
   const known = rotation !== null && pixelAspect === '1:1'
@@ -158,6 +184,7 @@ export function stream(row: ProbeStream): Stream {
     language: /^[a-z]{2,3}$/i.test(row.tags?.language ?? '') ? row.tags!.language! : null,
     width,
     height,
+    ...(rotation !== null ? { displayTransformVerified: true } : {}),
     rotation,
     pixelAspect,
     displayWidth: known ? (swap ? height : width) : null,

@@ -41,11 +41,11 @@ const result = check(cover, {role: 'COVER', primary: 0, geometry: 'ENCODED', max
 if (result.state !== 'ALLOW') console.log(result.issues)
 ```
 
-- 若调用方已有选定文件的摘要与长度，传入 `expected: {sha256, byteLength}` 做绑定核对。旧报告不能替另一份文件判定损坏或超限。没有 `expected` 时只检查本报告。文件替换后需要重新检测。
+- 若调用方已有选定文件的摘要与长度，传入 `expected: {sha256, byteLength}` 做绑定核对。旧报告不能替另一份文件判定损坏或超限。没有 `expected` 时只检查本报告。文件替换、最终回读失败或检测取消时，保留已观测的事实，但不据此判定当前文件超限。
 - 完整报告按流编号逐一核对清单、检测行、解码帧数与区间。检查不全或证据冲突时返回 `UNRESOLVED`。已确认损坏或有明确约束不符合时返回 `BLOCK`。使用方应只接受 `ALLOW`。探测和抽样完成都不足以通过。
-- 尺寸限制须指定 `primary` 及 `geometry`。显示尺寸按方形像素与旋转核对，不能替代编码尺寸。时长上限使用秒的整数分数，例如 `duration: {basis: 'PRIMARY_VIDEO', numerator: '5', denominator: '2'}` 表示不超过 2.5 秒。主画面须匹配指定流和输入时间基，`CONTAINER` 只用容器时长。
-- 完整检测对 PNG 启用 CRC 检查，并核对单帧 PNG、JPEG 的结束标记或 WebP 的 RIFF 长度。边界无法确认时返回 `INCOMPLETE`，包括某些带额外尾部数据的图片。无需按扩展名判断。该检查不保证发现所有损坏。
-- 复用历史图片报告时先运行 `check`。单图报告缺少与格式匹配的 `imageIntegrity` 时，`IMAGE_RECHECK_REQUIRED` 表示需用原文件重新执行 FULL。仅凭摘要相同无法补出缺失的检查结果。
+- 尺寸限制须指定 `primary` 及 `geometry`。显示尺寸要求方形像素和可确认的直角变换。仅有取整后的角度不能证明变换精确。旧报告缺少 `displayTransformVerified` 时，使用显示尺寸前需要重新检测，编码尺寸不受影响。时长上限使用秒的整数分数，例如 `duration: {basis: 'PRIMARY_VIDEO', numerator: '5', denominator: '2'}` 表示不超过 2.5 秒。主画面须匹配指定流和输入时间基，`CONTAINER` 只用容器时长。
+- 完整检测核对 PNG 的 CRC 与结束块，检查 JPEG 标记、基线 JPEG 的压缩数据块数，以及 WebP 的容器长度、块边界、画布与动画标记。边界无法确认时返回 `INCOMPLETE`，包括某些带额外尾部数据的图片。上述检查不能证明像素从未改变。
+- 复用历史图片报告时先运行 `check`。旧的 `JPEG_EOI` 和 `WEBP_RIFF_SIZE` 只记录了较弱的检查。遇到 `IMAGE_RECHECK_REQUIRED`，需要对原文件重新执行 FULL。缺失的检测证据无法从文件摘要推断。
 - 只有 `SAMPLE` 接受 `sampleMs`。显式传入无效模式、空流列表或非数组流选择会抛出 `RangeError('INVALID_OPTIONS')`。取消时保留此前观测到的流证据，返回的报告均与缓存和其他订阅隔离。
 
 ## 职责范围
