@@ -30,6 +30,8 @@ export interface Stream {
   displayHeight: number | null
   /** Absent on older reports that only used ffprobe's rounded angle. */
   displayTransformVerified?: true
+  /** FULL video frames checked before any automatic scaling or rotation. */
+  geometryFrames?: number
   rotation: number | null
   pixelAspect: string | null
   timeBase: string | null
@@ -79,7 +81,7 @@ export const hash = (value: unknown) => createHash('sha256').update(JSON.stringi
 export const isHash = (s: unknown): s is string => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s)
 
 // One revision for both the cache key and portable report checks.
-export const imageCheckVersion = 5
+export const imageCheckVersion = 6
 const images = new Map<string, { codec: string; integrity: NonNullable<Inspection['imageIntegrity']> }>([
   ['png_pipe', { codec: 'png', integrity: 'PNG_CRC_IEND' }],
   ['jpeg_pipe', { codec: 'mjpeg', integrity: 'JPEG_SCAN' }],
@@ -147,7 +149,7 @@ type ProbeStream = {
 // ffprobe can round a non-orthogonal rotation to an integer. Confirm the
 // actual transform before using it to compute exact display dimensions.
 // The two translation entries do not change the size of the picture.
-function displayRotation(row: ProbeStream) {
+export function displayRotation(row: ProbeStream) {
   const transforms =
     row.side_data_list?.filter((s) => s.rotation !== undefined || s.displaymatrix !== undefined) ?? []
   if (transforms.length > 1) return null

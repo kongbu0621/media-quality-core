@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { inputFormats, type Coverage, type Mode, type Stream } from './model.js'
+import { displayRotation, inputFormats, setDisplay, type Coverage, type Mode, type Stream } from './model.js'
 
 const maxOutput = 2 * 1024 * 1024
 export async function run(
@@ -65,6 +65,22 @@ export const damaged = (s: string) =>
     s
   )
 
+// Each invocation maps one input stream to output stream 0. Extra fields
+// after the checksum may contain FFmpeg packet flags or side data.
+function packet(s: string) {
+  const cols = s.split(',').map((v) => v.trim())
+  if (
+    cols[0] !== '0' ||
+    !/^-?\d{1,20}$/.test(cols[1] ?? '') ||
+    !/^-?\d{1,20}$/.test(cols[2] ?? '') ||
+    !/^\d{1,20}$/.test(cols[3] ?? '') ||
+    !/^[1-9]\d*$/.test(cols[4] ?? '') ||
+    !/^0x[\da-f]{8}$/i.test(cols[5] ?? '')
+  )
+    return null
+  return { pts: BigInt(cols[2]!), length: BigInt(cols[3]!) }
+}
+
 // Native WebP decoding can conceal a short VP8 partition. Ask an independent
 // decoder to consume exactly this chunk (no padding, EXIF or next chunk).
 export async function verifyVP8(
@@ -103,16 +119,90 @@ export async function verifyVP8(
     timeout
   )
   if (result.failure) return result.failure
-  const dimensions = /^#dimensions\s+0:\s*(\d+)x(\d+)\s*$/m.exec(result.out)
+  const lines = result.out.trim().split(/\r?\n/)
+  const dimensions = lines.filter((s) => s.startsWith('#dimensions '))
+  const frames = lines.filter((s) => s && !s.startsWith('#'))
   if (
     result.code !== 0 ||
     result.error.trim() ||
-    !dimensions ||
-    Number(dimensions[1]) !== row.width ||
-    Number(dimensions[2]) !== row.height ||
-    result.out.match(/^[ \t]*0,/gm)?.length !== 1
+    dimensions.length !== 1 ||
+    dimensions[0]!.replace(/\s+/g, ' ') !== '#dimensions 0: ' + row.width + 'x' + row.height ||
+    frames.length !== 1 ||
+    !packet(frames[0]!)
   )
     return 'WEBP_VP8_UNVERIFIED'
+  return null
+}
+
+// framecrc describes the output stream. FFmpeg can silently scale later
+// frames to its initial dimensions. Inspect the input frames separately,
+// retaining only values that apply to the entire selected video stream.
+export async function verifyGeometry(
+  binary: string,
+  file: string,
+  row: Stream,
+  frames: number,
+  signal: AbortSignal,
+  timeout: number
+) {
+  let { width, height, pixelAspect, rotation } = row
+  let seen = 0,
+    malformed = false
+  function observe(line: string) {
+    if (!line) return
+    const fields = line.match(
+      /^frame\|stream_index=(\d+)\|width=([1-9]\d*)\|height=([1-9]\d*)\|sample_aspect_ratio=(\d+:\d+|N\/A)(\|.*)?$/
+    )
+    if (!fields || Number(fields[1]) !== row.index) {
+      malformed = true
+      return
+    }
+    seen++
+    if (width !== Number(fields[2])) width = null
+    if (height !== Number(fields[3])) height = null
+    if (pixelAspect !== fields[4]) pixelAspect = null
+    // A codec can supply its own display matrix on individual frames.
+    // Side data names differ across ffprobe versions.
+    if (!fields[5] || fields[5] === '|') return
+    const side = fields[5].split('|').filter(Boolean)
+    if (side.length && rotation !== null) {
+      const matrix = side[0]?.match(/(?:^|:)displaymatrix=(.+)$/)
+      const angle = side[1]?.match(/(?:^|:)rotation=(-?\d+)$/)
+      if (side.length !== 2 || !matrix || !angle) rotation = null
+      else {
+        const transform = { displaymatrix: matrix[1]!.replaceAll('\\n', '\n'), rotation: Number(angle[1]) }
+        if (displayRotation({ index: row.index, side_data_list: [transform] }) !== rotation) rotation = null
+      }
+    }
+  }
+  const result = await run(
+    binary,
+    [
+      '-v',
+      'error',
+      '-select_streams',
+      String(row.index),
+      // Bound parallel decoding independently of the host's core count.
+      '-threads',
+      '4',
+      '-show_optional_fields',
+      'always',
+      '-show_entries',
+      'frame=stream_index,width,height,sample_aspect_ratio:frame_side_data=rotation,displaymatrix',
+      '-of',
+      'compact',
+      ...inputArgs(file),
+    ],
+    signal,
+    timeout,
+    observe
+  )
+  if (signal.aborted) return 'ABORTED'
+  if (result.failure) return result.failure
+  if (result.code !== 0 || result.error.trim() || result.out.trim() || malformed || seen !== frames)
+    return 'FRAME_GEOMETRY_UNVERIFIED'
+  Object.assign(row, { width, height, pixelAspect, geometryFrames: seen })
+  setDisplay(row, rotation)
   return null
 }
 
@@ -120,6 +210,7 @@ export async function decode(
   binary: string,
   file: string,
   row: Stream,
+  image: boolean,
   mode: Mode,
   sampleMs: number | null,
   signal: AbortSignal,
@@ -129,19 +220,27 @@ export async function decode(
     first = 0n,
     end = 0n,
     unit = '',
+    dimensions = '',
     lastDuration = 0n,
     malformed = false
   function evidence(s: string) {
-    const header = s.match(/^#tb 0:\s*(\d+\/\d+)/)
-    if (header) unit = header[1]!
+    if (s.startsWith('#tb ')) {
+      const header = s.match(/^#tb 0:\s*(\d{1,16}\/\d{1,16})$/)
+      if (!header || unit) malformed = true
+      else unit = header[1]!
+    }
+    if (image && s.startsWith('#dimensions ')) {
+      const size = s.match(/^#dimensions 0:\s*(\d+x\d+)$/)
+      if (!size || dimensions) malformed = true
+      else dimensions = size[1]!
+    }
     if (!s || s.startsWith('#')) return
-    const cols = s.split(',').map((v) => v.trim())
-    if (!/^-?\d+$/.test(cols[2] ?? '') || !/^\d+$/.test(cols[3] ?? '') || !(Number(cols[4]) > 0)) {
+    const frame = packet(s)
+    if (!unit || !frame) {
       malformed = true
       return
     }
-    const pts = BigInt(cols[2]!),
-      length = BigInt(cols[3]!)
+    const { pts, length } = frame
     if (!frames || pts < first) first = pts
     if (!frames || pts + length > end) end = pts + length
     lastDuration = length
@@ -166,6 +265,7 @@ export async function decode(
     '-nostats',
     '-progress',
     'pipe:3',
+    ...(image ? ['-noautorotate'] : []),
     ...(row.codec === 'png' ? ['-err_detect', 'crccheck+explode'] : []),
     ...inputArgs(file),
     '-map',
@@ -185,6 +285,8 @@ export async function decode(
   if (!frames || !tb || malformed || result.out.trim() || !/^progress=end\s*$/m.test(progress))
     return summary('INCOMPLETE', 'NO_END_EVIDENCE', code)
   if (mode === 'FULL') {
+    if (image && dimensions !== row.width + 'x' + row.height)
+      return summary('INCOMPLETE', 'IMAGE_DIMENSIONS_UNVERIFIED', code)
     // MP4 cover art commonly inherits the entire movie's duration. Its
     // decoded still does not need to span the movie's playback clock.
     if (row.attached && row.kind === 'video')

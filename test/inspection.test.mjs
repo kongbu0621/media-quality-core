@@ -4,7 +4,7 @@ import { crc32, deflateSync } from 'node:zlib'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { execFileSync, spawnSync } from 'node:child_process'
+import childProcess, { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -152,6 +152,40 @@ test('two cover ratios are separate inputs', async () => {
     assert.equal(check(r, { primary: 0, geometry: 'ENCODED', maxWidth: w, maxHeight: h }).state, 'ALLOW')
     assert.equal(r.checkedStreams[0].frames, 1)
   }
+})
+test('zero pixel limits do not condemn an asset or hide a real violation on the other axis', async () => {
+  const cover = await inspectBytes('limits', still('limits.png', 'png'))
+  for (const report of [cover, fixture]) {
+    const { width, height } = report.streamInventory[0]
+    const by = (maxWidth, maxHeight) =>
+      check(report, { primary: 0, geometry: 'ENCODED', maxWidth, maxHeight })
+    assert.equal(by(width, height).state, 'ALLOW')
+    for (const bad of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, '42', null]) {
+      assert.equal(by(bad, height).state, 'UNRESOLVED')
+      assert.equal(by(width, bad).state, 'UNRESOLVED')
+      const mixed = by(bad, height - 1)
+      assert.equal(mixed.state, 'BLOCK')
+      assert.deepEqual(
+        mixed.issues.filter((i) => i.state === 'BLOCK').map((i) => i.path),
+        ['Height']
+      )
+    }
+  }
+})
+test('padded tool identities and ambiguous duration fields cannot justify a decision', () => {
+  for (const report of [
+    { ...fixture, inspector: ' ' + fixture.inspector },
+    { ...fixture, tools: { ...fixture.tools, ffmpeg: fixture.tools.ffmpeg + '\n' } },
+  ])
+    assert.equal(check(report).state, 'UNRESOLVED')
+  const report = structuredClone(fixture)
+  const by = (basis) =>
+    check(report, { primary: 0, duration: { basis, numerator: '1', denominator: '1' } }).state
+  report.containerDuration.ticks = '0'
+  assert.equal(by('CONTAINER'), 'UNRESOLVED')
+  assert.equal(by('PRIMARY_VIDEO'), 'BLOCK')
+  report.streamInventory[0].streamDuration.seconds = 0
+  assert.equal(by('PRIMARY_VIDEO'), 'UNRESOLVED')
 })
 test('duration source cannot be substituted', async () => {
   const r = await inspect(mixed)
@@ -706,6 +740,145 @@ test('older display measurements need rechecking only for display constraints', 
   assert.equal(check(legacy).state, 'ALLOW')
 })
 
+test('video limits need matching frame geometry evidence on the chosen stream', async () => {
+  const r = JSON.parse(JSON.stringify(await inspect(extra)))
+  const by = (primary, geometry) => check(r, { primary, geometry, maxWidth: 160 })
+  r.checkedStreams.reverse()
+  assert.equal(by(2, 'ENCODED').state, 'ALLOW')
+  assert.equal(by(0, 'DISPLAY').state, 'BLOCK')
+  for (const count of [undefined, 0, 49, '50']) {
+    r.streamInventory[0].geometryFrames = count
+    assert.equal(by(0, 'DISPLAY').state, 'UNRESOLVED')
+    assert.equal(by(0, 'ENCODED').issues[0].code, 'FRAME_GEOMETRY_RECHECK_REQUIRED')
+    assert.equal(by(2, 'ENCODED').state, 'ALLOW')
+    assert.equal(check(r).state, 'ALLOW')
+  }
+})
+
+test('video size and pixel aspect changes invalidate only affected measurements', async () => {
+  for (const [name, size, sar] of [
+    ['first', '160x120', 1],
+    ['larger', '320x120', 1],
+    ['wide', '160x120', 2],
+  ]) {
+    make(
+      name + '.ts',
+      '-f',
+      'lavfi',
+      '-i',
+      'testsrc2=s=' + size + ':r=25:d=1',
+      '-vf',
+      'setsar=' + sar,
+      '-c:v',
+      'mpeg2video',
+      '-threads',
+      '1',
+      '-bf',
+      '0',
+      '-g',
+      '5'
+    )
+  }
+  for (const name of ['larger', 'wide']) {
+    writeFileSync(file('list.txt'), "file 'first.ts'\nfile '" + name + ".ts'\n")
+    const path = make(name + '-joined.ts', '-f', 'concat', '-i', file('list.txt'), '-c', 'copy')
+    const r = await inspect(path)
+    const s = r.streamInventory[0]
+    assert.equal(r.status, 'COMPLETE')
+    assert.ok(r.checkedStreams[0].frames > 25)
+    const by = (geometry, limits) => check(r, { role: 'VIDEO', primary: 0, geometry, ...limits }).state
+    assert.equal(by('DISPLAY', { maxWidth: 160 }), 'UNRESOLVED')
+    assert.equal(by('ENCODED', { maxHeight: 119 }), 'BLOCK')
+    assert.equal(by('ENCODED', { maxHeight: 120 }), 'ALLOW')
+    assert.equal(s.displayWidth, null)
+    if (name === 'larger') {
+      assert.equal(s.width, null)
+      assert.equal(by('ENCODED', { maxWidth: 160 }), 'UNRESOLVED')
+    } else {
+      assert.equal(s.pixelAspect, null)
+      assert.equal(by('ENCODED', { maxWidth: 160 }), 'ALLOW')
+    }
+  }
+})
+
+// Substitute only the requested tool stage, leaving the other processes,
+// pipes, cancellation and cache paths intact.
+async function withStage(match, script, exercise) {
+  const real = childProcess.spawn
+  try {
+    childProcess.spawn = (binary, args, opts) =>
+      match(binary, args) ? real(process.execPath, ['-e', script()], opts) : real(binary, args, opts)
+    syncBuiltinESMExports()
+    await exercise()
+  } finally {
+    childProcess.spawn = real
+    syncBuiltinESMExports()
+  }
+}
+
+test('inconsistent cover decoder output cannot certify a single image', async () => {
+  const name = 'decoder-output.jpg'
+  still(name, 'mjpeg')
+  const pool = createInspector()
+  const packet = '0, 0, 0, 1, 28800, 0x00000000'
+  let output
+  await withStage(
+    (binary, args) => binary === 'ffmpeg' && args.includes('framecrc'),
+    () => "require('node:fs').writeSync(3,'progress=end\\n'); console.log(" + JSON.stringify(output) + ')',
+    async () => {
+      for (output of [
+        '#tb 0: 1/25\n#dimensions 0: 1x1\n' + packet,
+        '#tb 0: 1/25\n#dimensions 0: 160x120\n1, 0, 0, 1, 28800, 0x00000000',
+        '#tb 0: 1/25\n#dimensions 0: 160x120\n0, 0, 0, 1, 28800',
+        '#tb 0: 1/25\n#tb 0: 1/50\n#dimensions 0: 160x120\n' + packet,
+      ]) {
+        const r = await pool.inspect(file(name))
+        assert.equal(r.status, 'INCOMPLETE')
+        assert.equal(r.imageIntegrity, undefined)
+        assert.equal(check(r, { role: 'COVER' }).state, 'UNRESOLVED')
+        assert.equal(pool.stats().cached, 0)
+      }
+    }
+  )
+  assert.equal(check(await pool.inspect(file(name)), { role: 'COVER' }).state, 'ALLOW')
+})
+
+test('frame verification requires the right stream and full count, cancels and retries cleanly', async () => {
+  const pool = createInspector()
+  const marker = file('reading-frames')
+  const frame = 'frame|stream_index=0|width=320|height=240|sample_aspect_ratio=1:1'
+  let script
+  await withStage(
+    (binary, args) => binary === 'ffprobe' && args.includes('-select_streams'),
+    () => script,
+    async () => {
+      for (const output of [Array(49).fill(frame), Array(50).fill(frame.replace('index=0', 'index=2'))]) {
+        script = 'console.log(' + JSON.stringify(output.join('\n')) + ')'
+        const r = await pool.inspect(ok)
+        assert.equal(r.reason, 'FRAME_GEOMETRY_UNVERIFIED')
+        assert.equal(r.streamInventory[0].geometryFrames, undefined)
+        assert.equal(check(r).state, 'UNRESOLVED')
+        assert.equal(pool.stats().cached, 0)
+      }
+      script = "require('node:fs').writeFileSync(" + JSON.stringify(marker) + ",''); setInterval(()=>{},1000)"
+      const signal = new AbortController()
+      const pending = pool.inspect(ok, { timeoutMs: 8000 }, signal.signal)
+      for (let i = 0; i < 800 && !existsSync(marker); i++) await wait(5)
+      signal.abort()
+      const r = await pending
+      assert.ok(existsSync(marker))
+      assert.equal(r.status, 'CANCELLED')
+      assert.equal(r.checkedStreams[0].frames, 50)
+      assert.equal(r.streamInventory[0].geometryFrames, undefined)
+      assert.deepEqual(pool.stats(), { runs: 3, active: 0, cached: 0, subscribers: 0 })
+    }
+  )
+  assert.equal(
+    check(await pool.inspect(ok), { primary: 0, geometry: 'DISPLAY', maxWidth: 320 }).state,
+    'ALLOW'
+  )
+})
+
 const coverOptions = { role: 'COVER', primary: 0 }
 function pngChunk(name, body) {
   const chunk = Buffer.alloc(12 + body.length)
@@ -979,6 +1152,35 @@ test('PNG valid checksums cannot hide invalid filter bytes, depths or palette st
   for (const [i, config] of bad.entries()) {
     const r = await inspectBytes('raster-' + i, rasterPNG(config))
     assert.notEqual(check(r, coverOptions).state, 'ALLOW', String(i))
+  }
+})
+test('PNG transparency keys must fit every grayscale or RGB sample, including sub-byte depths', async () => {
+  for (const [type, depth] of [
+    [0, 1],
+    [0, 4],
+    [0, 8],
+    [2, 8],
+    [2, 16],
+  ]) {
+    const channels = type === 0 ? 1 : 3
+    const key = Buffer.alloc(2 * channels)
+    const data = Buffer.alloc(1 + channels * depth)
+    for (const value of [2 ** depth - 1, 2 ** depth]) {
+      if (value > 65535) continue
+      key.writeUInt16BE(value, key.length - 2)
+      const input = rasterPNG({ type, depth, chunks: [pngChunk('tRNS', key)], data })
+      const pool = createInspector()
+      const r = await inspectBytes('key', input, pool)
+      if (value < 2 ** depth) {
+        assert.equal(check(r, coverOptions).state, 'ALLOW')
+        assert.equal(check({ ...r, imageCheckVersion: 5 }, coverOptions).state, 'UNRESOLVED')
+      } else {
+        assert.equal(r.reason, 'IMAGE_BOUNDARY')
+        assert.equal(r.imageIntegrity, undefined)
+        assert.equal(pool.stats().cached, 0)
+        assert.equal(check(r, coverOptions).state, 'UNRESOLVED')
+      }
+    }
   }
 })
 test('indexed PNG checks reconstructed pixels, not filters or packed padding bits', async () => {

@@ -150,13 +150,21 @@ export function check(r: Inspection, c: Constraints = {}) {
         ? selected[0]
         : undefined
     if (c.primary !== undefined && !primary) issue('primary', 'VIDEO_MISSING')
+    const needsRecheck =
+      primary &&
+      videoSpec(r.format) &&
+      primary.geometryFrames !== rows.find((row) => row.index === primary.index)?.frames
     for (const [key, limit] of [
       ['Width', c.maxWidth],
       ['Height', c.maxHeight],
     ] as const) {
       if (limit === undefined) continue
+      if (needsRecheck) {
+        issue(key, 'FRAME_GEOMETRY_RECHECK_REQUIRED')
+        continue
+      }
       const n = dimension(primary, key === 'Width', c.geometry)
-      if (n === null || !positive(n) || !index(limit)) issue(key, 'DIMENSION_UNKNOWN')
+      if (n === null || !positive(n) || !positive(limit)) issue(key, 'DIMENSION_UNKNOWN')
       else if (n > limit) issue(key, 'TOO_LARGE', true)
     }
     if (c.duration !== undefined) {

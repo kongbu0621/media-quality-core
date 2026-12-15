@@ -162,6 +162,9 @@ export async function png(
           if (!palette || length > palette) return
         } else if (type === 0 || type === 2) {
           if (length !== 2 * channels[type]!) return
+          // tRNS uses 16-bit storage even for 1/2/4/8-bit samples.
+          const key = await read(pos + 8, length)
+          for (let i = 0; i < length; i += 2) if (key.readUInt16BE(i) >= 2 ** info[8]!) return
         } else return
         transparent = true
       } else if (name === 'IEND') {

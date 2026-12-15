@@ -4,7 +4,7 @@ import type { Coverage, Stream, Time } from './model.js'
 export const record = (v: unknown) => v !== null && typeof v === 'object' && !Array.isArray(v)
 export const index = (n: number) => Number.isSafeInteger(n) && n >= 0
 export const positive = (n: number | null) => n !== null && index(n) && n > 0
-export const text = (s: unknown): s is string => typeof s === 'string' && s.trim().length > 0
+export const text = (s: unknown): s is string => typeof s === 'string' && s.length > 0 && s === s.trim()
 
 function decoded(stream: Stream, row: Coverage) {
   if (
@@ -111,6 +111,7 @@ export function fraction(t: Pick<Time, 'numerator' | 'denominator'>) {
 
 export function seconds(t: Time | null | undefined, stream?: Stream) {
   if (!t || t.unit !== 's' || !fraction(t)) return null
+  if (!Object.keys(t).every((k) => ['numerator', 'denominator', 'unit', 'source'].includes(k))) return null
   if (!stream) return t.source === 'format.duration' ? t : null
   const base = streamClock(stream.timeBase)
   if (t.source !== 'duration_ts' || !base) return null

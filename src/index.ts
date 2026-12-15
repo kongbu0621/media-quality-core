@@ -17,7 +17,7 @@ import {
 } from './model.js'
 import { containerBoundary } from './container.js'
 import type { Inspection, Options } from './model.js'
-import { run, damaged, decode, inputArgs, verifyVP8 } from './process.js'
+import { run, damaged, decode, inputArgs, verifyGeometry, verifyVP8 } from './process.js'
 import { imageBoundary, verifyPadding } from './image.js'
 import { orientation } from './orientation.js'
 export type * from './model.js'
@@ -64,8 +64,10 @@ async function readBytes(path: string, signal: AbortSignal, copy?: string) {
 
 async function version(binary: string, signal: AbortSignal, timeout: number, name: string) {
   const r = await run(binary, ['-version'], signal, timeout)
-  if (r.failure || r.code !== 0 || !r.out.startsWith(name + ' version ')) return null
-  return { version: r.out.split(/\s+/)[2]!, fingerprint: hash([binary, r.out]) }
+  const first = r.out.split(/\r?\n/, 1)[0]!
+  const version = first.split(/\s+/)[2]
+  if (r.failure || r.code !== 0 || !first.startsWith(name + ' version ') || !version) return null
+  return { version, fingerprint: hash([binary, r.out]) }
 }
 
 async function analyze(
@@ -109,7 +111,8 @@ async function analyze(
     const indices = report.streamInventory.map((s) => s.index)
     if (new Set(indices).size !== indices.length) throw Error('DUPLICATE_INDEX')
     report.inventoryComplete = true
-    const container = report.mode === 'FULL' ? videoSpec(report.format)?.integrity : undefined
+    const video = report.mode === 'FULL' ? videoSpec(report.format) : undefined
+    const container = video?.integrity
     const bounded =
       !container ||
       (await containerBoundary(file, report.byteLength!, container, report.streamInventory, signal))
@@ -118,7 +121,7 @@ async function analyze(
       if (signal.aborted) break
       if (wanted.includes(row.index))
         report.checkedStreams.push(
-          await decode(binary.ffmpeg, file, row, report.mode, report.sampleMs, signal, timeout)
+          await decode(binary.ffmpeg, file, row, row === image, report.mode, report.sampleMs, signal, timeout)
         )
     }
     const invalid = report.checkedStreams.find((c) => c.status === 'INVALID')
@@ -129,6 +132,14 @@ async function analyze(
       return { ...report, reason: missing?.reason ?? 'STREAM_MISSING' }
     if (!bounded) return { ...report, reason: 'CONTAINER_BOUNDARY' }
     if (container) report.containerIntegrity = container
+    if (video) {
+      for (const coverage of report.checkedStreams) {
+        const row = report.streamInventory.find((s) => s.index === coverage.index)!
+        if (row.kind !== 'video' || row.attached) continue
+        const reason = await verifyGeometry(binary.ffprobe, file, row, coverage.frames, signal, timeout)
+        if (reason) return { ...report, reason }
+      }
+    }
     if (
       report.mode === 'FULL' &&
       spec &&
@@ -214,6 +225,7 @@ export function createInspector(maxEntries = 16) {
         imageIntegrity: imageCheckVersion,
         containers: videos,
         displayMatrix: 1,
+        frameGeometry: 1,
         timeout,
       }),
       toolchainDigest: hash(null),
