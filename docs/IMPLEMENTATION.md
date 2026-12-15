@@ -32,3 +32,15 @@ ffprobe -v error -show_entries stream=index,codec_type,width,height:stream_dispo
 ```
 
 预期严格解码成功，盘点为 0、1、2，实际检查为 0、1。全文件覆盖检查必须指出缺少索引 2。补测附图与主画面混排、额外音轨、内嵌字幕、未知流、盘点中断及流索引变化。不能以“多了一条流”为由把健康文件判为损坏。
+
+## 画面与音轨长度不同
+
+使用前面生成的 `ok.mp4`，保留两秒画面，换入三秒音轨。不要加 `-shortest`。
+
+```sh
+ffmpeg -nostdin -v error -i ok.mp4 -f lavfi -i sine=d=3 -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac mixed.mp4
+ffprobe -v error -show_entries stream=index,codec_type,time_base,duration_ts,duration:format=duration -of compact mixed.mp4
+ffmpeg -nostdin -v error -xerror -i mixed.mp4 -map 0:v:0 -map 0:a -f null -
+```
+
+本地 FFmpeg 7.1.6 对照结果为主画面 `25600 × 1/12800` 秒、音轨 `132300 × 1/44100` 秒、容器 `3.000000` 秒，严格解码成功。其他工具链按实际时间基校验。用通用闭上限 5/2 秒，`PRIMARY_VIDEO` 通过，`CONTAINER` 超限。删除容器时长后复测，后者未确定，前者不变。
