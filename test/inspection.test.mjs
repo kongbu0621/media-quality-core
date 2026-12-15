@@ -1710,3 +1710,106 @@ test('same-byte replacement or restore between reads invalidates just that reque
       assert.equal(pool.stats().runs, warm ? 1 : 2)
     }
 })
+
+test('JPEG validates every DC and AC symbol even when the scan uses only zero codes', async () => {
+  // A single 8x8 gray block uses 00 for DC zero and 00 for EOB. Code 01
+  // is declared but never used. Only the low nibble is the AC magnitude.
+  const segment = (id, data) => [255, id, 0, data.length + 2, ...data]
+  const table = (extra) => [0, 2, ...Array(14).fill(0), 0, extra]
+  const scan = (start, end, data) => [...segment(0xda, [1, 1, 0, start, end, 0]), data]
+  const pool = createInspector()
+  for (const progressive of [false, true])
+    for (const [dc, ac, valid] of [
+      [11, 0xfa, true],
+      [1, 0xf0, true],
+      [12, 1, false],
+      [16, 1, false],
+      [1, 0x0b, false],
+      [1, 0xfb, false],
+    ]) {
+      const data = Buffer.from([
+        255, 216,
+        ...segment(0xdb, [0, ...Array(64).fill(1)]),
+        ...segment(progressive ? 0xc2 : 0xc0, [8, 0, 8, 0, 8, 1, 1, 17, 0]),
+        ...segment(0xc4, [0, ...table(dc), 16, ...table(ac)]),
+        ...(progressive ? [...scan(0, 0, 63), ...scan(1, 63, 63)] : scan(0, 63, 15)),
+        255, 217,
+      ])
+      const cached = pool.stats().cached
+      const r = await inspectBytes('symbol.jpg', data, pool)
+      assert.equal(check(r, coverOptions).state === 'ALLOW', valid, [progressive, dc, ac].join('/'))
+      if (!valid) {
+        assert.equal(r.imageIntegrity, undefined)
+        assert.equal(pool.stats().cached, cached)
+      }
+    }
+})
+
+test('version 7 JPEG reports require reinspection without invalidating PNG or WebP', async () => {
+  for (const [ext, codec, prior] of [['jpg', 'mjpeg', 7], ['png', 'png', 6], ['webp', 'libwebp', 7]]) {
+    const report = await inspectBytes('policy', still('policy.' + ext, codec))
+    const saved = JSON.parse(JSON.stringify({ ...report, imageCheckVersion: prior }))
+    assert.equal(check(report, coverOptions).state, 'ALLOW')
+    const d = check(saved, { ...coverOptions, geometry: 'ENCODED', maxWidth: 1 })
+    assert.equal(d.state, ext === 'jpg' ? 'UNRESOLVED' : 'BLOCK')
+    if (ext === 'jpg') assert.equal(d.issues[0].code, 'IMAGE_RECHECK_REQUIRED')
+  }
+})
+
+test('unsupported cover classification is independent of the temporary directory name', () => {
+  const image = file('unsupported.gif')
+  writeFileSync(image, Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64'))
+  for (const name of ['normal', 'truncated', 'corrupted video']) {
+    const temp = mkdtempSync(file(name))
+    const result = spawnSync(process.execPath, ['dist/cli.js', image, 'FULL'], {
+      env: { ...process.env, TMPDIR: temp, TMP: temp, TEMP: temp },
+      encoding: 'utf8',
+    })
+    assert.equal(result.status, 1)
+    const r = JSON.parse(result.stdout)
+    assert.equal(r.status, 'INCOMPLETE', name)
+    assert.equal(check(r, coverOptions).state, 'UNRESOLVED')
+    assert.deepEqual(fs.readdirSync(temp), [])
+  }
+})
+
+async function controlledCover(name, cases) {
+  const path = file(name)
+  writeFileSync(path, still(name + '.jpg', 'mjpeg'))
+  const pool = createInspector()
+  let script
+  await withStage(
+    (binary, args) => binary === 'ffmpeg' && args.includes('framecrc'),
+    () => script,
+    async () => {
+      for (const [error, progress, reason] of cases) {
+        script = [
+          "console.log('#tb 0: 1/25\\n#dimensions 0: 160x120\\n#sar 0: 1/1\\n0, 0, 0, 1, 28800, 0x00000000')",
+          "require('node:fs').writeSync(3," + JSON.stringify(progress) + ')',
+          'process.stderr.write(' + JSON.stringify(error) + ')',
+        ].join(';')
+        const r = await pool.inspect(path)
+        assert.equal(r.checkedStreams[0].frames, 1)
+        assert.equal(r.reason, reason)
+        assert.notEqual(check(r, coverOptions).state, 'ALLOW')
+        assert.equal(pool.stats().cached, 0)
+      }
+    }
+  )
+  assert.equal(check(await pool.inspect(path), coverOptions).state, 'ALLOW')
+}
+
+test('early decode errors survive long diagnostics and zero exit status', async () => {
+  await controlledCover('diagnostics', [
+    ['error while decoding\n' + ' '.repeat(16384), 'progress=end\n', 'DECODE_ERROR'],
+    ['error while decoding\n' + 'warning\n'.repeat(2048), 'progress=end\n', 'DECODE_ERROR'],
+    ['unclassified failure\n' + ' '.repeat(16384), 'progress=end\n', 'TOOL_ERROR'],
+  ])
+})
+
+test('a stale end marker cannot certify a later unfinished decode', async () => {
+  await controlledCover('unfinished', [
+    ['', 'progress=end\nframe=2\nprogress=continue\n', 'NO_END_EVIDENCE'],
+    ['', 'progress=end\r\nframe=2', 'NO_END_EVIDENCE'],
+  ])
+})

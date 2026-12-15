@@ -38,7 +38,11 @@ export async function run(
     if (out.length > maxOutput) stop('OUTPUT_LIMIT')
   })
   child.stderr!.setEncoding('utf8').on('data', (s: string) => {
-    error = (error + s).slice(-8192)
+    // Keep earlier diagnostics, even when later output is whitespace.
+    // Stop on overflow instead of certifying a partial diagnostic stream.
+    if (error.length > maxOutput) return
+    error += s
+    if (error.length > maxOutput) stop('OUTPUT_LIMIT')
   })
   child.stdio[3]?.on('data', (chunk) => {
     progress = (progress + String(chunk)).slice(-4096)
@@ -61,9 +65,11 @@ export const inputArgs = (file: string) => [
   '-i',
   file,
 ]
-export const damaged = (s: string) =>
+// FFmpeg includes the snapshot path in diagnostics. Its directory name
+// is not a decoder observation (for example, a temp root named "truncated").
+export const damaged = (s: string, file: string) =>
   /crc mismatch|corrupt|invalid data found|error (while )?decoding|partial file|invalid nal|damaged|truncat|moov atom not found|invalid buffer size/i.test(
-    s
+    s.replaceAll(file, '<input>')
   )
 
 // Each invocation maps one input stream to output stream 0. Extra fields
@@ -284,11 +290,11 @@ export async function decode(
   ]
   const result = await run(binary, args, signal, timeout, evidence)
   const { code, failure, error, progress } = result
-  if (damaged(error)) return summary('INVALID', 'DECODE_ERROR', code)
+  if (damaged(error, file)) return summary('INVALID', 'DECODE_ERROR', code)
   if (signal.aborted) return summary('CANCELLED', 'ABORTED', code)
   if (failure || code !== 0 || error.trim()) return summary('INCOMPLETE', failure || 'TOOL_ERROR', code)
   const tb = unit.match(/^([1-9]\d*)\/([1-9]\d*)$/)
-  if (!frames || !tb || malformed || result.out.trim() || !/^progress=end\s*$/m.test(progress))
+  if (!frames || !tb || malformed || result.out.trim() || !/(?:^|\n)progress=end\s*$/.test(progress))
     return summary('INCOMPLETE', 'NO_END_EVIDENCE', code)
   if (mode === 'FULL') {
     if (image && dimensions !== row.width + 'x' + row.height)

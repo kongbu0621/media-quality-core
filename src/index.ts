@@ -100,7 +100,7 @@ async function analyze(
       signal,
       timeout
     )
-    if (damaged(p.error)) return { ...report, status: 'INVALID' as const, reason: 'PROBE_ERROR' }
+    if (damaged(p.error, file)) return { ...report, status: 'INVALID' as const, reason: 'PROBE_ERROR' }
     if (p.failure || p.code !== 0 || p.error.trim()) return { ...report, reason: p.failure || 'PROBE_FAILED' }
     // ffprobe writes 64-bit time stamps as JSON numbers. Protect them before parsing.
     const data = JSON.parse(p.out.replace(/("(?:duration_ts|start_pts)"\s*:\s*)(-?\d+)/g, '$1"$2"'))
@@ -228,6 +228,7 @@ export function createInspector(maxEntries = 16) {
         sampleMs,
         streams,
         strict: true,
+        diagnostics: 2,
         imageIntegrity: imageCheckVersions,
         containers: videos,
         displayMatrix: 1,

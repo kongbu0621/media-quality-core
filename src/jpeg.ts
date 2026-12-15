@@ -35,7 +35,13 @@ function readTables(data: Buffer, tables: Tables) {
       const count = data[p++]!
       // A JPEG code cannot consist entirely of ones (alignment padding).
       if (code + count >= 2 ** (bits + 1) || value + count > data.length) return false
-      for (let n = 0; n < count; n++) table.set(code++, data[value++]!)
+      for (let n = 0; n < count; n++) {
+        // Both supported scan types use 8-bit samples. Validate the whole
+        // definition, including symbols that this picture never selects.
+        const symbol = data[value++]!
+        if (id < 16 ? symbol > 11 : (symbol & 15) > 10) return false
+        table.set(code++, symbol)
+      }
     }
     if (!table.size || table.size > 256) return false
     tables.set(id, table)

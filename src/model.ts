@@ -92,7 +92,7 @@ const images = new Map<
   { codec: string; integrity: NonNullable<Inspection['imageIntegrity']>; version: number }
 >([
   ['png_pipe', { codec: 'png', integrity: 'PNG_CRC_IEND', version: 6 }],
-  ['jpeg_pipe', { codec: 'mjpeg', integrity: 'JPEG_SCAN', version: 7 }],
+  ['jpeg_pipe', { codec: 'mjpeg', integrity: 'JPEG_SCAN', version: 8 }],
   ['webp_pipe', { codec: 'webp', integrity: 'WEBP_CHUNKS', version: 7 }],
 ])
 export const imageCheckVersions = Object.fromEntries(
