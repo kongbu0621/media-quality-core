@@ -20,3 +20,15 @@ ffmpeg -nostdin -v error -xerror -i broken.mp4 -map 0:v:0 -map '0:a:0?' -f null 
 ```
 
 在 FFmpeg 7.1.6 的一次 Linux 验证中，截断文件仍声明视频 2 秒、50 帧。普通解码报告错误但退出码为 0，严格模式非零。其他构建的诊断可能不同。验收要求是损坏样本不能被判完整，正常对照片须完成。另测旋转 90°、第二音轨损坏、无音轨、仅抽样、工具不可用和共享检测中途取消一个目标。
+
+## 部分解码成功不等于全文件通过
+
+复用前面的 `ok.mp4`，附加一条非默认红色视频流，并明确只解码第一条视频和音频。
+
+```sh
+ffmpeg -nostdin -v error -i ok.mp4 -f lavfi -i color=c=red:s=160x120:r=25:d=2 -map 0:v:0 -map 0:a:0 -map 1:v:0 -c copy -c:v:1 mpeg4 -disposition:v:1 0 extra.mp4
+ffmpeg -nostdin -v error -xerror -i extra.mp4 -map 0:v:0 -map 0:a -f null -
+ffprobe -v error -show_entries stream=index,codec_type,width,height:stream_disposition=default -of compact extra.mp4
+```
+
+预期严格解码成功，盘点为 0、1、2，实际检查为 0、1。全文件覆盖检查必须指出缺少索引 2。补测附图与主画面混排、额外音轨、内嵌字幕、未知流、盘点中断及流索引变化。不能以“多了一条流”为由把健康文件判为损坏。
