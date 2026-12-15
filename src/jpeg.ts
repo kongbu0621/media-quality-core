@@ -180,7 +180,10 @@ export async function jpeg(
               : null
           )
         }
-        if (marker === 0xe1 && segment.toString('latin1', 0, 6) === 'Exif\0\0') geometry.exif(segment)
+        if (marker === 0xe1 && segment.toString('latin1', 0, 4) === 'Exif') {
+          // A reader may already have chosen the orientation at the first scan.
+          geometry.exif(!sawScan && segment[4] === 0 && segment[5] === 0 ? segment.subarray(6) : null)
+        }
         if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
           if (frame || sawScan || progression) return false
           if (segment.length !== 6 + 3 * segment[5]!) return false

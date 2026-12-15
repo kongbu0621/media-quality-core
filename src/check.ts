@@ -1,4 +1,4 @@
-import { imageSpec, isHash, videoSpec } from './model.js'
+import { imageDisplayVersion, imageSpec, isHash, videoSpec } from './model.js'
 import type { Inspection } from './model.js'
 import { coverage, dimension, fraction, index, positive, record, seconds, text } from './evidence.js'
 
@@ -134,6 +134,7 @@ export function check(r: Inspection, c: Constraints = {}) {
       r.imageIntegrity !== undefined ||
       r.imageCheckVersion !== undefined ||
       r.imageAspectChecked !== undefined ||
+      r.imageDisplayVersion !== undefined ||
       !container ||
       !video.length
     )
@@ -173,9 +174,15 @@ export function check(r: Inspection, c: Constraints = {}) {
         issue(key, 'FRAME_GEOMETRY_RECHECK_REQUIRED')
         continue
       }
-      if (primary && c.geometry === 'DISPLAY' && imageSpec(r.format) && r.imageAspectChecked !== true) {
-        issue(key, 'IMAGE_ASPECT_RECHECK_REQUIRED')
-        continue
+      if (primary && c.geometry === 'DISPLAY' && imageSpec(r.format)) {
+        if (r.imageAspectChecked !== true) {
+          issue(key, 'IMAGE_ASPECT_RECHECK_REQUIRED')
+          continue
+        }
+        if (r.imageDisplayVersion !== imageDisplayVersion) {
+          issue(key, 'IMAGE_DISPLAY_RECHECK_REQUIRED')
+          continue
+        }
       }
       const n = dimension(primary, key === 'Width', c.geometry)
       if (n === null || !positive(n) || !positive(limit)) issue(key, 'DIMENSION_UNKNOWN')

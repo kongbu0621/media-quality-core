@@ -68,7 +68,8 @@ async function webp(
       else {
         const data = Buffer.alloc(length)
         if ((await input.read(data, 0, length, start)).bytesRead !== length) return false
-        exif(data)
+        // WebP can carry the TIFF data with or without the APP1 identifier.
+        exif(data.toString('latin1', 0, 6) === 'Exif\0\0' ? data.subarray(6) : data)
       }
     } else if (type === 'VP8 ' || type === 'VP8L') {
       if (type === 'VP8 ' ? alpha !== Boolean(flags & 16) : alpha) return false

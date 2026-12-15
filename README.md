@@ -54,14 +54,15 @@ if (result.state !== 'ALLOW') console.log(result.issues)
 - 单张图片完整检测会核对 PNG 数据块、压缩流、行过滤器和调色板索引，JPEG 标记、量化表、哈夫曼表及顺序式或渐进式扫描，以及 WebP 数据块、透明层与画布。对有损 WebP 另取 VP8 数据复核，无法确认解码结果时返回 `WEBP_VP8_UNVERIFIED`。无法排除填充字节影响像素时返回 `WEBP_PADDING_UNVERIFIED`。无法确认完整时不放行。可正常显示但未传完全部频段或精度的渐进式 JPEG 也可能需要复核。检测不能证明像素从未改变。
 - 图片完整检查会比对探测值和未经自动旋转的解码尺寸，并检查 PNG 的灰度或 RGB 透明色是否在位深范围内。EXIF 旋转只应用一次，不改编码宽高。镜像、方向冲突或方向不明时，显示尺寸保持未知。平台使用编码尺寸时仍可独立判定。
 - 封面显示尺寸还需要像素比例证据。FULL 核对探测值、解码输出和 PNG 的 pHYs 或 JPEG 的 JFIF 密度声明。比例记录冲突、重复、无效或无法确认时，显示尺寸未知，编码宽高仍可独立使用。只核对编码尺寸的平台不受此变化影响。
-- 若旧单图报告已通过完整性检查，仅在要求 `DISPLAY` 尺寸上限时需要新增的 `imageAspectChecked`。遇到 `IMAGE_ASPECT_RECHECK_REQUIRED` 请用原图重新执行 FULL。该标记表示已执行核对，显示尺寸仍可能未知。
+- 图片中的 EXIF 重复、格式与容器不符、主目录截断，或在 JPEG 首次扫描、PNG 首个 IDAT 之后才出现时，读取方可能采用不同的方向。此时保留编码尺寸，显示尺寸标为未知。例如一张 320×240 图片在末尾声明旋转 90°，不能凭它判定显示宽度是否超过 250 像素。
+- 单图完整性检查通过后，只有判断 `DISPLAY` 尺寸上限时才要求 `imageAspectChecked` 和当前的 `imageDisplayVersion`。遇到 `IMAGE_ASPECT_RECHECK_REQUIRED` 或 `IMAGE_DISPLAY_RECHECK_REQUIRED` 请用原图重新执行 FULL。已执行检查仍无法确认尺寸时返回 `DIMENSION_UNKNOWN`。这些显示检查不影响 `ENCODED` 限制。
 - FULL 还检查 MP4/MOV 系列顶层数据块和 AVI 外层长度。内嵌单帧附图独立记录解码结果。带附图的文件交付检查返回 `UNRESOLVED`，请核对轨道并单独选择封面。
 - 复用历史报告时先运行 `check`。单图检查类型和 `imageCheckVersion` 按格式匹配。PNG 沿用第 6 版，WebP 沿用第 7 版，JPEG 需要第 8 版。旧 JPEG 报告请用原图重新执行 FULL，确保未被当前画面使用的哈夫曼表符号也已经检查。WebP 还须有 `webpLosslessPayload`，有无损数据时须保留 `tools.magick`。MP4/MOV 系列和 AVI 还需匹配的 `containerIntegrity`。遇到 `IMAGE_RECHECK_REQUIRED` 或 `CONTAINER_RECHECK_REQUIRED`，请用原文件重新执行 FULL。不要手工补写版本。绑定、覆盖、完整性或用途不满足交付前提时，不再依据该报告判定尺寸、时长超限或需要的音轨缺失。
 - 只有 `SAMPLE` 接受 `sampleMs`。显式传入无效模式、空流列表或非数组流选择会抛出 `RangeError('INVALID_OPTIONS')`。取消时保留此前观测到的流证据，返回的报告均与缓存和其他订阅隔离。
 
 ## 职责范围
 
-按通用条件检查媒体事实。各平台的限制、发布策略和自动修复由调用方或其他组件负责。
+按通用条件检查媒体事实。各平台的限制、发布策略和自动修复由调用方或其他组件负责。向预演或规格组件传入历史报告之前，对照待用文件的摘要、字节长度、用途及实际限制调用当前版本的 `check`。下游可以理解 `Inspection/v1` 的通用字段，但未必知道哪个版本的图片检查已经过期。
 
 ## 首个验收场景
 

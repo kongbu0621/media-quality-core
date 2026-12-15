@@ -1813,3 +1813,92 @@ test('a stale end marker cannot certify a later unfinished decode', async () => 
     ['', 'progress=end\r\nframe=2', 'NO_END_EVIDENCE'],
   ])
 })
+
+const exifRotate = Buffer.from('49492a0008000000010012010300010000000600000000000000', 'hex')
+const noOrientation = Buffer.from('49492a0008000000000000000000', 'hex')
+function withExif(original, ext, records, late = false, prefix = 'Exif\0\0') {
+  const chunks = records.map((data) => {
+    if (ext === 'png') return pngChunk('eXIf', data)
+    if (ext === 'webp') {
+      const head = Buffer.from('4558494600000000', 'hex')
+      head.writeUInt32LE(data.length, 4)
+      return Buffer.concat([head, data, Buffer.alloc(data.length % 2)])
+    }
+    const head = Buffer.from([255, 225, 0, 2 + prefix.length + data.length])
+    return Buffer.concat([head, Buffer.from(prefix), data])
+  })
+  if (ext === 'webp') {
+    const result = Buffer.concat([original, ...chunks])
+    result[20] |= 8
+    result.writeUInt32LE(result.length - 8, 4)
+    return result
+  }
+  const pos = ext === 'png' ? (late ? -12 : 33) : late ? -2 : 2
+  return Buffer.concat([original.subarray(0, pos), ...chunks, original.subarray(pos)])
+}
+
+async function uncertainDisplay(data) {
+  const r = await inspectBytes('unsettled-exif', data)
+  const s = r.streamInventory[0]
+  assert.equal(r.status, 'COMPLETE')
+  assert.deepEqual([s.width, s.height], [160, 120])
+  assert.deepEqual([s.rotation, s.displayWidth, s.displayHeight], [null, null, null])
+  assert.equal(s.displayTransformVerified, undefined)
+  for (const axis of ['maxWidth', 'maxHeight']) {
+    const limits = { ...coverOptions, [axis]: 130 }
+    const display = check(r, { ...limits, geometry: 'DISPLAY' })
+    assert.equal(display.state, 'UNRESOLVED')
+    assert.equal(display.issues[0].code, 'DIMENSION_UNKNOWN')
+    assert.equal(check(r, { ...limits, geometry: 'ENCODED' }).state, axis === 'maxWidth' ? 'BLOCK' : 'ALLOW')
+  }
+}
+
+test('late EXIF cannot swap the display axes of an already delivered raster', async () => {
+  for (const [ext, codec] of [['jpg', 'mjpeg'], ['png', 'png']]) {
+    const data = still('late-exif.' + ext, codec)
+    const early = await inspectBytes('early', withExif(data, ext, [exifRotate]))
+    assert.equal(check(early, { ...coverOptions, geometry: 'DISPLAY', maxWidth: 130 }).state, 'ALLOW')
+    await uncertainDisplay(withExif(data, ext, [exifRotate], true))
+  }
+})
+
+test('duplicate EXIF is ambiguous even when only one directory specifies orientation', async () => {
+  for (const [ext, codec] of [['jpg', 'mjpeg'], ['png', 'png'], ['webp', 'libwebp']]) {
+    const data = still('multi-exif.' + ext, codec, 'color=c=red@0.5:s=160x120,format=rgba')
+    for (const records of [[noOrientation, exifRotate], [exifRotate, noOrientation]])
+      await uncertainDisplay(withExif(data, ext, records))
+    const single = await inspectBytes('one-directory', withExif(data, ext, [noOrientation]))
+    assert.equal(single.streamInventory[0].rotation, 0)
+  }
+})
+
+test('EXIF envelope and complete primary directory are checked per image format', async () => {
+  const jpg = still('header.jpg', 'mjpeg')
+  const raw = still('header.png', 'png')
+  await uncertainDisplay(withExif(jpg, 'jpg', [exifRotate], false, 'Exif\0X'))
+  await uncertainDisplay(withExif(raw, 'png', [Buffer.concat([Buffer.from('Exif\0\0'), exifRotate])]))
+  await uncertainDisplay(withExif(raw, 'png', [exifRotate.subarray(0, -1)]))
+  const thumb = Buffer.from(noOrientation)
+  thumb.writeUInt32LE(thumb.length, thumb.length - 4)
+  const onlyThumbnail = Buffer.concat([thumb, exifRotate.subarray(8)])
+  const report = await inspectBytes('thumb', withExif(jpg, 'jpg', [onlyThumbnail]))
+  assert.equal(report.streamInventory[0].rotation, 0)
+})
+
+test('old image display evidence expires independently of integrity and encoded limits', async () => {
+  for (const [ext, codec] of [['jpg', 'mjpeg'], ['png', 'png'], ['webp', 'libwebp']]) {
+    const r = await inspectBytes('saved-exif', still('saved-exif.' + ext, codec))
+    for (const version of [undefined, 0, '1', 2]) {
+      const old = JSON.parse(JSON.stringify({ ...r, imageDisplayVersion: version }))
+      assert.equal(check(old, coverOptions).state, 'ALLOW')
+      for (const maxWidth of [120, 160]) {
+        const c = { ...coverOptions, maxWidth }
+        assert.equal(check(old, { ...c, geometry: 'ENCODED' }).state, maxWidth === 160 ? 'ALLOW' : 'BLOCK')
+        const d = check(old, { ...c, geometry: 'DISPLAY' })
+        assert.equal(d.state, 'UNRESOLVED')
+        assert.equal(d.issues[0].code, 'IMAGE_DISPLAY_RECHECK_REQUIRED')
+      }
+    }
+  }
+  assert.equal(check({ ...fixture, imageDisplayVersion: 1 }).state, 'UNRESOLVED')
+})

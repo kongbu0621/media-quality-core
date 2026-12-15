@@ -76,6 +76,8 @@ export interface Inspection {
   imageCheckVersion?: number
   /** FULL compared probe, decoded aspect and any PNG/JFIF density declarations. */
   imageAspectChecked?: true
+  /** Orientation policy used for DISPLAY measurements only. */
+  imageDisplayVersion?: number
   /** Which WebP data required a second lossless decoder, if any. */
   webpLosslessPayload?: 'ALPH' | 'VP8L' | 'NONE'
   /** Present on FULL inspections of containers with explicit outer lengths. */
@@ -86,6 +88,8 @@ export interface Inspection {
 export const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 export const isHash = (s: unknown): s is string => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s)
 
+// Display evidence can expire without invalidating encoded dimensions.
+export const imageDisplayVersion = 1
 // The cache and portable reports use the same per-format revisions.
 const images = new Map<
   string,

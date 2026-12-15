@@ -176,7 +176,8 @@ export async function png(
           physical && physical[8]! <= 1 ? [physical.readUInt32BE(0), physical.readUInt32BE(4)] : null
         )
       } else if (name === 'eXIf') {
-        geometry.exif(length <= 65536 ? await read(pos + 8, length) : null)
+        // eXIf contains bare TIFF. A reader may ignore a chunk after IDAT.
+        geometry.exif(!started && length <= 65536 ? await read(pos + 8, length) : null)
       } else if (['acTL', 'fcTL', 'fdAT'].includes(name) || /^[A-Z]/.test(name)) return
       let crc = crc32(header.subarray(4))
       for (let p = pos + 8; p < end; ) {

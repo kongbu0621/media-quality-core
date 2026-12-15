@@ -1,10 +1,10 @@
 // Only IFD0 describes the original image. The thumbnail's orientation is
 // independent. Never infer an exact quarter turn from a reflection or a
 // malformed/ambiguous tag. Keep encoded dimensions usable in those cases.
-function readOrientation(raw: Buffer | null) {
-  if (!raw) return null
-  const t = raw.toString('latin1', 0, 6) === 'Exif\0\0' ? raw.subarray(6) : raw
-  if (t.length < 8) return null
+// The container reader supplies a bare TIFF directory or null when its
+// location or envelope prevents a reliable interpretation.
+function readOrientation(t: Buffer | null) {
+  if (!t || t.length < 8) return null
   const order = t.toString('latin1', 0, 2)
   if (order !== 'II' && order !== 'MM') return null
   const u16 = (pos: number) => (order === 'II' ? t.readUInt16LE(pos) : t.readUInt16BE(pos))
@@ -12,7 +12,8 @@ function readOrientation(raw: Buffer | null) {
   const start = u32(4)
   if (u16(2) !== 42 || start < 8 || start + 2 > t.length) return null
   const end = start + 2 + 12 * u16(start)
-  if (end > t.length) return null
+  // The four-byte link is part of IFD0. Never follow it into the thumbnail.
+  if (end + 4 > t.length) return null
   let result: number | undefined
   for (let pos = start + 2; pos < end; pos += 12) {
     if (u16(pos) !== 0x112) continue
@@ -48,10 +49,12 @@ export type ImageGeometry = ReturnType<typeof imageGeometry>
 export function imageGeometry(streamAngle: number | null) {
   let density: [number, number] | null | undefined
   let angle: number | null | undefined
+  let seenExif = false
   return {
-    exif(raw: Buffer | null) {
-      const rotation = readOrientation(raw)
-      if (rotation !== undefined) angle = angle === undefined ? rotation : null
+    exif(tiff: Buffer | null) {
+      // Readers may choose different records, including one with no tag.
+      angle = seenExif ? null : readOrientation(tiff)
+      seenExif = true
     },
     // Multiple density records are ambiguous even if the decoder picks
     // just one. Missing optional metadata does not invent an aspect.

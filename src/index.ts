@@ -9,6 +9,7 @@ import {
   hash,
   imageSpec,
   imageCheckVersions,
+  imageDisplayVersion,
   isHash,
   stream,
   setDisplay,
@@ -158,6 +159,7 @@ async function analyze(
       image.pixelAspect = geometry.aspect(image.pixelAspect)
       setDisplay(image, geometry.rotation())
       report.imageAspectChecked = true
+      report.imageDisplayVersion = imageDisplayVersion
       report.imageIntegrity = spec.integrity
       report.imageCheckVersion = spec.version
     }
@@ -233,6 +235,7 @@ export function createInspector(maxEntries = 16) {
         containers: videos,
         displayMatrix: 1,
         imageAspect: 1,
+        imageDisplayVersion,
         frameGeometry: 1,
         timeout,
       }),
