@@ -62,21 +62,23 @@ export interface Inspection {
   checkedStreams: Coverage[]
   containerDuration: Time | null
   format: string | null
+  /** Present only after the matching FULL single-image checks succeeded. */
+  imageIntegrity?: 'PNG_CRC_IEND' | 'JPEG_EOI' | 'WEBP_RIFF_SIZE'
   /** No loudness analysis is performed. */
   audioSignal: 'UNKNOWN'
 }
 export const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 export const isHash = (s: unknown): s is string => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s)
 
-const images = new Map([
-  ['png_pipe', 'png'],
-  ['jpeg_pipe', 'mjpeg'],
-  ['webp_pipe', 'webp'],
+const images = new Map<string, { codec: string; integrity: NonNullable<Inspection['imageIntegrity']> }>([
+  ['png_pipe', { codec: 'png', integrity: 'PNG_CRC_IEND' }],
+  ['jpeg_pipe', { codec: 'mjpeg', integrity: 'JPEG_EOI' }],
+  ['webp_pipe', { codec: 'webp', integrity: 'WEBP_RIFF_SIZE' }],
 ])
 const videos = [['mov', 'mp4', 'm4a', '3gp', '3g2', 'mj2'], ['matroska', 'webm'], ['avi'], ['mpegts']]
 // Keep tool input formats and the report validator in sync.
 export const inputFormats = [...videos.flat(), ...images.keys()].join(',')
-export const imageCodec = (format: string | null) => (format === null ? null : (images.get(format) ?? null))
+export const imageSpec = (format: string | null) => (format === null ? null : (images.get(format) ?? null))
 export function videoFormat(format: string | null) {
   if (typeof format !== 'string') return false
   const aliases = format.split(',')

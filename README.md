@@ -45,6 +45,7 @@ if (result.state !== 'ALLOW') console.log(result.issues)
 - 完整报告按流编号逐一核对清单、检测行、解码帧数与区间。检查不全或证据冲突时返回 `UNRESOLVED`。已确认损坏或有明确约束不符合时返回 `BLOCK`。使用方应只接受 `ALLOW`。探测和抽样完成都不足以通过。
 - 尺寸限制须指定 `primary` 及 `geometry`。显示尺寸按方形像素与旋转核对，不能替代编码尺寸。时长上限使用秒的整数分数，例如 `duration: {basis: 'PRIMARY_VIDEO', numerator: '5', denominator: '2'}` 表示不超过 2.5 秒。主画面须匹配指定流和输入时间基，`CONTAINER` 只用容器时长。
 - 完整检测对 PNG 启用 CRC 检查，并核对单帧 PNG、JPEG 的结束标记或 WebP 的 RIFF 长度。边界无法确认时返回 `INCOMPLETE`，包括某些带额外尾部数据的图片。无需按扩展名判断。该检查不保证发现所有损坏。
+- 复用历史图片报告时先运行 `check`。单图报告缺少与格式匹配的 `imageIntegrity` 时，`IMAGE_RECHECK_REQUIRED` 表示需用原文件重新执行 FULL。仅凭摘要相同无法补出缺失的检查结果。
 - 只有 `SAMPLE` 接受 `sampleMs`。显式传入无效模式、空流列表或非数组流选择会抛出 `RangeError('INVALID_OPTIONS')`。取消时保留此前观测到的流证据，返回的报告均与缓存和其他订阅隔离。
 
 ## 职责范围

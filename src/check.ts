@@ -1,4 +1,4 @@
-import { imageCodec, isHash, videoFormat } from './model.js'
+import { imageSpec, isHash, videoFormat } from './model.js'
 import type { Inspection } from './model.js'
 import { coverage, dimension, fraction, index, positive, record, seconds, text } from './evidence.js'
 
@@ -93,19 +93,21 @@ export function check(r: Inspection, c: Constraints = {}) {
   // A stale report cannot establish a violation for the selected file.
   if (bound && r.reason !== 'INPUT_CHANGED') {
     const video = streams.filter((s) => s?.kind === 'video' && s.attached === false)
-    const codec = imageCodec(r.format)
-    if (codec) {
+    const spec = imageSpec(r.format)
+    if (spec) {
       const image = video[0]
       if (
         streams.length !== 1 ||
         !image ||
-        image.codec !== codec ||
+        image.codec !== spec.codec ||
         !positive(image.width) ||
         !positive(image.height) ||
         rows.length !== 1 ||
         rows[0]?.frames !== 1
       )
         issue('format', 'SINGLE_IMAGE_UNVERIFIED')
+      else if (r.status === 'COMPLETE' && r.mode === 'FULL' && r.imageIntegrity !== spec.integrity)
+        issue('imageIntegrity', 'IMAGE_RECHECK_REQUIRED')
       if (c.role === 'VIDEO') issue('format', 'UNEXPECTED_MEDIA')
     } else if (c.role === 'COVER' || !videoFormat(r.format) || !video.length)
       issue('format', 'UNEXPECTED_MEDIA')

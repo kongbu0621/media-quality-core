@@ -4,7 +4,7 @@ import { lstat, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
-import { decimal, hash, imageCodec, isHash, stream } from './model.js'
+import { decimal, hash, imageSpec, isHash, stream } from './model.js'
 import type { Inspection, Options } from './model.js'
 import { run, damaged, decode, imageBoundary, inputArgs } from './process.js'
 export type * from './model.js'
@@ -87,14 +87,18 @@ async function analyze(
     if (invalid) return { ...report, status: 'INVALID' as const, reason: invalid.reason }
     if (missing || wanted.length !== report.checkedStreams.length)
       return { ...report, reason: missing?.reason ?? 'STREAM_MISSING' }
-    const codec = imageCodec(report.format)
+    const spec = imageSpec(report.format)
     if (
       report.mode === 'FULL' &&
-      codec &&
-      report.checkedStreams[0]?.frames === 1 &&
-      !(await imageBoundary(file, codec, report.byteLength!))
-    )
-      return { ...report, reason: 'IMAGE_BOUNDARY' }
+      spec &&
+      report.streamInventory.length === 1 &&
+      report.streamInventory[0]?.codec === spec.codec &&
+      report.checkedStreams[0]?.frames === 1
+    ) {
+      if (!(await imageBoundary(file, spec.codec, report.byteLength!)))
+        return { ...report, reason: 'IMAGE_BOUNDARY' }
+      report.imageIntegrity = spec.integrity
+    }
     return { ...report, status: 'COMPLETE' as const, reason: 'REQUEST_COVERED' }
   } catch {
     return { ...report, reason: 'INSPECTION_FAILED' }
@@ -150,7 +154,7 @@ export function createInspector(maxEntries = 16) {
       inputSha256: null,
       byteLength: null,
       tools: { ffmpeg: null, ffprobe: null },
-      configDigest: hash({ inspector, mode, sampleMs, streams, strict: true, imageIntegrity: 1, timeout }),
+      configDigest: hash({ inspector, mode, sampleMs, streams, strict: true, imageIntegrity: 2, timeout }),
       toolchainDigest: hash(null),
       mode,
       sampleMs,

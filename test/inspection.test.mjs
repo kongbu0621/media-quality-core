@@ -274,6 +274,7 @@ test('single image delivery is separate from a successful decode and from video 
     const pair = file('pair-' + ext)
     writeFileSync(pair, Buffer.concat([data, data]))
     const multi = await inspect(pair)
+    assert.equal(multi.imageIntegrity, undefined)
     assert.equal(multi.checkedStreams[0].frames, 2)
     assert.equal(multi.status, 'COMPLETE')
     assert.equal(check(multi).state, 'UNRESOLVED')
@@ -293,6 +294,29 @@ test('single image delivery is separate from a successful decode and from video 
   }
   assert.equal(check(fixture, { role: 'VIDEO' }).state, 'ALLOW')
   assert.notEqual(check(fixture, { role: 'COVER' }).state, 'ALLOW')
+})
+
+test('reusing an older image report requires evidence of the matching integrity check', async () => {
+  const path = make('legacy.png', '-f', 'lavfi', '-i', 'color=s=160x120', '-frames:v', '1', '-threads', '1')
+  const saved = JSON.parse(JSON.stringify(await inspect(path)))
+  const expected = { sha256: saved.inputSha256, byteLength: saved.byteLength }
+  const legacy = { ...saved }
+  delete legacy.imageIntegrity
+  for (const r of [legacy, { ...saved, imageIntegrity: 'JPEG_EOI' }]) {
+    assert.equal(check(r).state, 'UNRESOLVED')
+    const result = check(r, { role: 'COVER', expected })
+    assert.equal(result.state, 'UNRESOLVED')
+    assert.ok(result.issues.some((i) => i.code === 'IMAGE_RECHECK_REQUIRED'))
+  }
+  assert.equal(saved.imageIntegrity, 'PNG_CRC_IEND')
+  assert.equal(check(saved, { role: 'COVER', expected }).state, 'ALLOW')
+  for (const mode of ['PROBE', 'SAMPLE']) {
+    const partial = await inspect(path, { mode })
+    assert.equal(partial.imageIntegrity, undefined)
+    assert.equal(check(partial).state, 'UNRESOLVED')
+  }
+  assert.equal(fixture.imageIntegrity, undefined)
+  assert.equal(check(fixture).state, 'ALLOW')
 })
 
 test('a decoder may recover pixels from a truncated JPEG or a PNG with a bad CRC', async () => {
@@ -321,6 +345,7 @@ test('a decoder may recover pixels from a truncated JPEG or a PNG with a bad CRC
     if (ext === 'png') data[29] ^= 8
     writeFileSync(path, ext === 'png' ? data : data.subarray(0, -1))
     const r = await pool.inspect(path)
+    assert.equal(r.imageIntegrity, undefined)
     assert.notEqual(r.status, 'COMPLETE', ext)
     assert.notEqual(check(r, { role: 'COVER' }).state, 'ALLOW')
     assert.equal(pool.stats().cached, 0)
