@@ -2,7 +2,7 @@ import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setTimeout as wait } from 'node:timers/promises'
@@ -101,6 +101,7 @@ test('tail damage is not certified by a readable header', async () => {
   const probe = await inspect(broken, { mode: 'PROBE' })
   assert.equal(probe.status, 'COMPLETE')
   assert.equal(check(probe).state, 'UNRESOLVED')
+  assert.ok(!check(probe).issues.some((i) => i.code === 'CONFLICTING_REPORT'))
   const full = await inspect(broken)
   assert.notEqual(full.status, 'COMPLETE')
   assert.notEqual(check(full).state, 'ALLOW')
@@ -167,7 +168,19 @@ test('unsupported input and missing tools fail closed', async () => {
   assert.equal((await inspect(file('missing'))).status, 'INCOMPLETE')
   for (const opt of ['ffprobe', 'ffmpeg'])
     assert.equal((await inspect(ok, { [opt]: file('missing') })).reason, 'TOOL_UNAVAILABLE')
-  for (const options of [{ mode: 'other' }, { streams: [0, 0] }, { streams: [-1] }, { timeoutMs: 0 }])
+  for (const options of [
+    { mode: 'other' },
+    { mode: null },
+    { timeoutMs: null },
+    { streams: false },
+    { streams: null },
+    { mode: 'FULL', sampleMs: 5 },
+    { mode: 'SAMPLE', sampleMs: null },
+    { ffprobe: '' },
+    { streams: [0, 0] },
+    { streams: [-1] },
+    { timeoutMs: 0 },
+  ])
     await assert.rejects(inspect(ok, options), RangeError)
 })
 test('cache shares work, isolates mutations and splits configurations', async () => {
@@ -232,3 +245,235 @@ test('CLI stdout is JSON and exit status distinguishes failure', () => {
     assert.equal(JSON.parse(p.stdout).schema, 'Inspection/v1')
   }
 })
+
+test('single image delivery is separate from a successful decode and from video delivery', async () => {
+  for (const [ext, codec] of [
+    ['png', 'png'],
+    ['jpg', 'mjpeg'],
+    ['webp', 'libwebp'],
+  ]) {
+    const path = make(
+      'cover.' + ext,
+      '-f',
+      'lavfi',
+      '-i',
+      'testsrc2=s=120x160',
+      '-frames:v',
+      '1',
+      '-c:v',
+      codec,
+      '-threads',
+      '1'
+    )
+    const single = await inspect(path)
+    const opts = { role: 'COVER', primary: 0, geometry: 'ENCODED', maxWidth: 120, maxHeight: 160 }
+    assert.equal(check(single, opts).state, 'ALLOW')
+    assert.equal(check(single, { ...opts, maxWidth: 119 }).state, 'BLOCK')
+    assert.notEqual(check(single, { role: 'VIDEO' }).state, 'ALLOW')
+    const data = readFileSync(path)
+    const pair = file('pair-' + ext)
+    writeFileSync(pair, Buffer.concat([data, data]))
+    const multi = await inspect(pair)
+    assert.equal(multi.checkedStreams[0].frames, 2)
+    assert.equal(multi.status, 'COMPLETE')
+    assert.equal(check(multi).state, 'UNRESOLVED')
+    assert.equal(check(multi, opts).state, 'UNRESOLVED')
+    for (const edit of [
+      (r) => (r.streamInventory[0].attached = true),
+      (r) => (r.streamInventory[0].codec = 'h264'),
+      (r) => (r.streamInventory[0].width = null),
+      (r) => (r.streamInventory[0].kind = 'audio'),
+      (r) => (r.checkedStreams[0].frames = 2),
+      (r) => (r.checkedStreams[0].frames = '1'),
+    ]) {
+      const r = structuredClone(single)
+      edit(r)
+      assert.notEqual(check(r, { role: 'COVER' }).state, 'ALLOW')
+    }
+  }
+  assert.equal(check(fixture, { role: 'VIDEO' }).state, 'ALLOW')
+  assert.notEqual(check(fixture, { role: 'COVER' }).state, 'ALLOW')
+})
+
+test('a decoder may recover pixels from a truncated JPEG or a PNG with a bad CRC', async () => {
+  const pool = createInspector()
+  for (const [ext, codec] of [
+    ['jpg', 'mjpeg'],
+    ['png', 'png'],
+    ['webp', 'libwebp'],
+  ]) {
+    const data = readFileSync(
+      make(
+        'integrity.' + ext,
+        '-f',
+        'lavfi',
+        '-i',
+        'testsrc2=s=320x240',
+        '-frames:v',
+        '1',
+        '-c:v',
+        codec,
+        '-threads',
+        '1'
+      )
+    )
+    const path = file('damaged-' + ext)
+    if (ext === 'png') data[29] ^= 8
+    writeFileSync(path, ext === 'png' ? data : data.subarray(0, -1))
+    const r = await pool.inspect(path)
+    assert.notEqual(r.status, 'COMPLETE', ext)
+    assert.notEqual(check(r, { role: 'COVER' }).state, 'ALLOW')
+    assert.equal(pool.stats().cached, 0)
+  }
+})
+
+test('every complete report binds one consistent decode to each inventoried stream', () => {
+  const reordered = structuredClone(fixture)
+  reordered.checkedStreams.reverse()
+  assert.equal(check(reordered).state, 'ALLOW')
+  for (const change of [
+    (r) => r.checkedStreams.push({ ...r.checkedStreams[0], status: 'INVALID' }),
+    (r) => r.checkedStreams.push({ ...r.checkedStreams[0], index: 88 }),
+    (r) => (r.checkedStreams[0].range = null),
+    (r) => (r.checkedStreams[0].range.end = '-1'),
+    (r) => (r.checkedStreams[0].range.timeBase = '1/0'),
+    (r) => (r.checkedStreams[0].frames = 1.5),
+    (r) => (r.streamInventory[0].declaredFrames = '51'),
+    (r) => (r.streamInventory[0].kind = 'other'),
+    (r) => (r.streamInventory[0].index = r.checkedStreams[0].index = -1),
+    (r) => (r.inventoryComplete = 'true'),
+    (r) => (r.reason = 'INPUT_CHANGED'),
+    (r) => (r.sampleMs = 10),
+    (r) => (r.tools.ffprobe = null),
+    (r) => (r.configDigest = ''),
+    (r) => (r.toolchainDigest = ''),
+    (r) => (r.inspector = ''),
+    (r) => (r.format = 'unexpected'),
+    (r) => (r.checkedStreams = [null]),
+    (r) => (r.streamInventory = null),
+  ]) {
+    const r = structuredClone(fixture)
+    change(r)
+    assert.equal(check(r).state, 'UNRESOLVED', String(change))
+  }
+  const audio = structuredClone(fixture)
+  audio.streamInventory[1].declaredFrames = '9999999'
+  assert.equal(check(audio).state, 'ALLOW')
+})
+
+test('unbound evidence cannot impose a block on another file or answer its constraints', () => {
+  const other = { sha256: '0'.repeat(64), byteLength: fixture.byteLength }
+  const constraints = { expected: other, primary: 0, maxWidth: 1, geometry: 'ENCODED' }
+  assert.equal(check(fixture, constraints).state, 'UNRESOLVED')
+  assert.equal(check({ ...fixture, status: 'INVALID' }, constraints).state, 'UNRESOLVED')
+  assert.equal(check({ ...fixture, status: 'INVALID' }).state, 'BLOCK')
+  for (const options of [
+    { expected: null },
+    { duration: null },
+    { indices: 0 },
+    { indices: null },
+    { role: 'OTHER' },
+    { requireAudio: 'yes' },
+    { maxWidht: 1 },
+  ]) {
+    assert.equal(check(fixture, options).state, 'UNRESOLVED')
+  }
+})
+
+test('duration source, exact ticks, and independent display axes are checked before limits', () => {
+  const r = structuredClone(fixture)
+  const s = r.streamInventory[0]
+  const time = (basis) =>
+    check(r, { primary: 0, duration: { basis, numerator: '2', denominator: '1' } }).state
+  s.streamDuration.source = 'format.duration'
+  assert.equal(time('PRIMARY_VIDEO'), 'UNRESOLVED')
+  assert.equal(time('CONTAINER'), 'ALLOW')
+  r.containerDuration.source = 'duration_ts'
+  assert.equal(time('CONTAINER'), 'UNRESOLVED')
+  s.streamDuration = { source: 'duration_ts', numerator: '1001', denominator: '1000', unit: 's' }
+  s.timeBase = '1/25'
+  assert.equal(time('PRIMARY_VIDEO'), 'UNRESOLVED')
+  s.timeBase = '1/30000'
+  assert.equal(time('PRIMARY_VIDEO'), 'ALLOW')
+  s.streamDuration.numerator = 1001
+  assert.equal(time('PRIMARY_VIDEO'), 'UNRESOLVED')
+  const opts = { primary: 0, geometry: 'DISPLAY', maxWidth: 320, maxHeight: 240 }
+  s.displayWidth = 17
+  assert.equal(check(r, opts).state, 'UNRESOLVED')
+  assert.equal(check(r, { ...opts, maxHeight: 239 }).state, 'BLOCK')
+  assert.equal(check(r, { ...opts, geometry: 'ENCODED' }).state, 'ALLOW')
+  s.width = -1
+  assert.equal(check(r, { ...opts, geometry: 'ENCODED' }).state, 'UNRESOLVED')
+})
+
+test('changing one shared input cannot expose mutable state from the other subscriber or cache', async () => {
+  const pool = createInspector()
+  const path = file('shared.mp4')
+  writeFileSync(path, bytes)
+  const first = pool.inspect(path),
+    other = pool.inspect(ok)
+  await untilActive(pool)
+  for (let i = 0; i < 400 && pool.stats().subscribers !== 2; i++) await wait(5)
+  assert.equal(pool.stats().subscribers, 2)
+  writeFileSync(path, Buffer.alloc(bytes.length))
+  const [changed, clean] = await Promise.all([first, other])
+  assert.equal(changed.reason, 'INPUT_CHANGED')
+  assert.equal(clean.status, 'COMPLETE')
+  assert.equal(check(changed, { primary: 0, geometry: 'ENCODED', maxWidth: 1 }).state, 'UNRESOLVED')
+  changed.streamInventory[0].width = 7777
+  changed.checkedStreams.length = 0
+  const cached = await pool.inspect(ok)
+  assert.deepEqual(cached, clean)
+  assert.equal(pool.stats().runs, 1)
+})
+
+test(
+  'subscribers keep independent evidence at cancellation, including a prior decode error',
+  { skip: process.platform === 'win32' },
+  async () => {
+    // A deterministic pause between streams, without relying on decoder speed.
+    const marker = file('audio-started')
+    const ffmpeg = file('controlled-decoder')
+    writeFileSync(
+      ffmpeg,
+      `#!/usr/bin/env node
+const fs = require('node:fs')
+if (process.argv.includes('-version')) console.log('ffmpeg version test')
+else if (process.argv.includes('0:0')) {
+  console.error('error while decoding')
+  process.exitCode = 1
+} else {
+  fs.writeFileSync(${JSON.stringify(marker)}, 'started')
+  setInterval(()=>{},1000)
+}
+`,
+      { mode: 0o700 }
+    )
+    const pool = createInspector()
+    const a = new AbortController(),
+      b = new AbortController()
+    const first = pool.inspect(ok, { ffmpeg, timeoutMs: 8000 }, a.signal)
+    const last = pool.inspect(ok, { ffmpeg, timeoutMs: 8000 }, b.signal)
+    try {
+      for (let i = 0; i < 800 && (!existsSync(marker) || pool.stats().subscribers !== 2); i++) await wait(5)
+      assert.ok(existsSync(marker))
+      assert.equal(pool.stats().subscribers, 2)
+      a.abort()
+      const partial = await first
+      assert.equal(partial.status, 'CANCELLED')
+      assert.equal(partial.checkedStreams.length, 1)
+      assert.equal(partial.checkedStreams[0].status, 'INVALID')
+      partial.checkedStreams.length = 0
+      b.abort()
+      const stopped = await last
+      assert.equal(stopped.status, 'CANCELLED')
+      assert.equal(stopped.checkedStreams[0].status, 'INVALID')
+      assert.equal(stopped.checkedStreams[1].status, 'CANCELLED')
+      assert.deepEqual(pool.stats(), { runs: 1, active: 0, cached: 0, subscribers: 0 })
+    } finally {
+      a.abort()
+      b.abort()
+      await Promise.allSettled([first, last])
+    }
+  }
+)

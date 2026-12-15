@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
-import type { Coverage, Mode, Stream } from './model.js'
+import { open } from 'node:fs/promises'
+import { inputFormats, type Coverage, type Mode, type Stream } from './model.js'
 
 const maxOutput = 2 * 1024 * 1024
 export async function run(
@@ -56,14 +57,41 @@ export const inputArgs = (file: string) => [
   '-protocol_whitelist',
   'file',
   '-format_whitelist',
-  'mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,png_pipe,jpeg_pipe,webp_pipe',
+  inputFormats,
   '-i',
   file,
 ]
 export const damaged = (s: string) =>
-  /corrupt|invalid data found|error (while )?decoding|partial file|invalid nal|damaged|truncat|moov atom not found|invalid buffer size/i.test(
+  /crc mismatch|corrupt|invalid data found|error (while )?decoding|partial file|invalid nal|damaged|truncat|moov atom not found|invalid buffer size/i.test(
     s
   )
+
+// Some decoders recover a final frame from an incomplete image without
+// signalling a failure. Inspect the isolated file, never the original path.
+export async function imageBoundary(file: string, codec: string, bytes: number) {
+  if (bytes < 12) return false
+  const input = await open(file, 'r')
+  try {
+    const block = Buffer.alloc(12)
+    const { bytesRead } = await input.read(
+      block,
+      0,
+      block.length,
+      codec === 'webp' ? 0 : bytes - block.length
+    )
+    if (bytesRead !== block.length) return false
+    if (codec === 'mjpeg') return block.readUInt16BE(10) === 0xffd9
+    if (codec === 'png') return block.toString('hex') === '0000000049454e44ae426082'
+    return (
+      codec === 'webp' &&
+      block.toString('latin1', 0, 4) === 'RIFF' &&
+      block.toString('latin1', 8) === 'WEBP' &&
+      block.readUInt32LE(4) + 8 === bytes
+    )
+  } finally {
+    await input.close()
+  }
+}
 
 export async function decode(
   binary: string,
@@ -91,8 +119,8 @@ export async function decode(
     }
     const pts = BigInt(cols[2]!),
       length = BigInt(cols[3]!)
-    if (!frames) first = pts
-    if (pts + length > end) end = pts + length
+    if (!frames || pts < first) first = pts
+    if (!frames || pts + length > end) end = pts + length
     lastDuration = length
     frames++
   }
@@ -115,6 +143,7 @@ export async function decode(
     '-nostats',
     '-progress',
     'pipe:3',
+    ...(row.codec === 'png' ? ['-err_detect', 'crccheck+explode'] : []),
     ...inputArgs(file),
     '-map',
     '0:' + row.index,
@@ -130,7 +159,7 @@ export async function decode(
   if (signal.aborted) return summary('CANCELLED', 'ABORTED', code)
   if (failure || code !== 0 || error.trim()) return summary('INCOMPLETE', failure || 'TOOL_ERROR', code)
   const tb = unit.match(/^([1-9]\d*)\/([1-9]\d*)$/)
-  if (!frames || !tb || malformed || !/^progress=end\s*$/m.test(progress))
+  if (!frames || !tb || malformed || result.out.trim() || !/^progress=end\s*$/m.test(progress))
     return summary('INCOMPLETE', 'NO_END_EVIDENCE', code)
   if (mode === 'FULL') {
     if (row.kind === 'video' && row.declaredFrames && BigInt(row.declaredFrames) > BigInt(frames))

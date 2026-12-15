@@ -3,7 +3,18 @@
   "version": "0.1.0-alpha.1",
   "type": "module",
   "files": [
-    "dist"
+    "dist/check.js",
+    "dist/check.d.ts",
+    "dist/cli.js",
+    "dist/cli.d.ts",
+    "dist/evidence.js",
+    "dist/evidence.d.ts",
+    "dist/index.js",
+    "dist/index.d.ts",
+    "dist/model.js",
+    "dist/model.d.ts",
+    "dist/process.js",
+    "dist/process.d.ts"
   ],
   "exports": {
     ".": {

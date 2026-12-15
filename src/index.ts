@@ -4,11 +4,11 @@ import { lstat, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
-import { decimal, hash, isHash, stream } from './model.js'
+import { decimal, hash, imageCodec, isHash, stream } from './model.js'
 import type { Inspection, Options } from './model.js'
-import { run, damaged, decode, inputArgs } from './process.js'
+import { run, damaged, decode, imageBoundary, inputArgs } from './process.js'
 export type * from './model.js'
-export { check } from './check.js'
+export { check, type Constraints } from './check.js'
 
 const inspector = '0.1.0-alpha.1'
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0 && n <= 2147483647
@@ -40,13 +40,12 @@ async function version(binary: string, signal: AbortSignal, timeout: number, nam
 
 async function analyze(
   file: string,
-  base: Inspection,
+  report: Inspection,
   binary: { ffmpeg: string; ffprobe: string },
   selected: number[] | null,
   timeout: number,
   signal: AbortSignal
 ) {
-  const report = structuredClone(base)
   try {
     const p = await run(
       binary.ffprobe,
@@ -88,6 +87,14 @@ async function analyze(
     if (invalid) return { ...report, status: 'INVALID' as const, reason: invalid.reason }
     if (missing || wanted.length !== report.checkedStreams.length)
       return { ...report, reason: missing?.reason ?? 'STREAM_MISSING' }
+    const codec = imageCodec(report.format)
+    if (
+      report.mode === 'FULL' &&
+      codec &&
+      report.checkedStreams[0]?.frames === 1 &&
+      !(await imageBoundary(file, codec, report.byteLength!))
+    )
+      return { ...report, reason: 'IMAGE_BOUNDARY' }
     return { ...report, status: 'COMPLETE' as const, reason: 'REQUEST_COVERED' }
   } catch {
     return { ...report, reason: 'INSPECTION_FAILED' }
@@ -97,6 +104,7 @@ async function analyze(
 interface Job {
   controller: AbortController
   subscribers: number
+  observed: Inspection
   result: Promise<Inspection>
 }
 
@@ -111,21 +119,29 @@ export function createInspector(maxEntries = 16) {
     options: Options = {},
     signal = new AbortController().signal
   ): Promise<Inspection> {
-    const mode = options.mode ?? 'FULL'
+    if (
+      !options ||
+      typeof options !== 'object' ||
+      Array.isArray(options) ||
+      (options.streams !== undefined && !Array.isArray(options.streams)) ||
+      (options.sampleMs !== undefined && (options.mode !== 'SAMPLE' || !positive(options.sampleMs))) ||
+      [options.ffmpeg, options.ffprobe].some((s) => s !== undefined && (typeof s !== 'string' || !s.trim()))
+    )
+      throw RangeError('INVALID_OPTIONS')
+    const { mode = 'FULL', timeoutMs: timeout = 120000 } = options
     const sampleMs = mode === 'SAMPLE' ? (options.sampleMs ?? 1000) : null
-    const timeout = options.timeoutMs ?? 120000
-    const streams = options.streams ? [...options.streams].sort((a, b) => a - b) : null
+    const streams = options.streams ? [...options.streams] : null
     const binary = { ffprobe: options.ffprobe ?? 'ffprobe', ffmpeg: options.ffmpeg ?? 'ffmpeg' }
     if (
       !['FULL', 'PROBE', 'SAMPLE'].includes(mode) ||
       !positive(timeout) ||
-      (sampleMs !== null && !positive(sampleMs)) ||
       (streams &&
         (!streams.length ||
           new Set(streams).size !== streams.length ||
           streams.some((s) => !Number.isSafeInteger(s) || s < 0)))
     )
       throw RangeError('INVALID_OPTIONS')
+    streams?.sort((a, b) => a - b)
     const base: Inspection = {
       schema: 'Inspection/v1',
       inspector,
@@ -134,7 +150,7 @@ export function createInspector(maxEntries = 16) {
       inputSha256: null,
       byteLength: null,
       tools: { ffmpeg: null, ffprobe: null },
-      configDigest: hash({ inspector, mode, sampleMs, streams, strict: true, timeout }),
+      configDigest: hash({ inspector, mode, sampleMs, streams, strict: true, imageIntegrity: 1, timeout }),
       toolchainDigest: hash(null),
       mode,
       sampleMs,
@@ -146,7 +162,9 @@ export function createInspector(maxEntries = 16) {
       audioSignal: 'UNKNOWN',
     }
     let dir: string | undefined
-    const cancelled = (): Inspection => ({ ...base, status: 'CANCELLED', reason: 'ABORTED' })
+    let report: Inspection | undefined
+    const cancelled = (): Inspection =>
+      structuredClone({ ...(report ?? base), status: 'CANCELLED', reason: 'ABORTED' })
     try {
       if (signal.aborted) return cancelled()
       dir = await mkdtemp(join(tmpdir(), 'media-inspect-'))
@@ -161,28 +179,30 @@ export function createInspector(maxEntries = 16) {
       base.toolchainDigest = hash([probe, decoder])
       if (!probe || (!decoder && mode !== 'PROBE')) return { ...base, reason: 'TOOL_UNAVAILABLE' }
       const key = hash([identity, base.configDigest, base.toolchainDigest])
-      let report = cache.get(key)
+      report = cache.get(key)
       if (!report) {
         let job = active.get(key)
         if (!job) {
           runs++
           const controller = new AbortController()
           const owned = dir
-          const result = analyze(input, base, binary, streams, timeout, controller.signal).finally(
+          const observed = structuredClone(base)
+          const result = analyze(input, observed, binary, streams, timeout, controller.signal).finally(
             async () => {
               if (active.get(key)?.controller === controller) active.delete(key)
               await rm(owned, { recursive: true, force: true })
             }
           )
           dir = undefined
-          job = { result, controller, subscribers: 0 }
+          job = { result, controller, observed, subscribers: 0 }
           active.set(key, job)
         }
         const shared = job
         shared.subscribers++
         let leave!: () => void
         const abort = new Promise<Inspection>((resolve) => {
-          leave = () => resolve(cancelled())
+          // A departing subscriber keeps only the facts observed so far.
+          leave = () => resolve(structuredClone(shared.observed))
           signal.addEventListener('abort', leave, { once: true })
         })
         try {
@@ -192,15 +212,14 @@ export function createInspector(maxEntries = 16) {
           if (--shared.subscribers === 0 && signal.aborted) {
             if (active.get(key) === shared) active.delete(key)
             shared.controller.abort()
-            const last = await shared.result
-            if (last.checkedStreams.some((c) => c.status === 'INVALID')) report = last
+            report = await shared.result
           }
         }
       }
-      if (signal.aborted) return { ...report, status: 'CANCELLED', reason: 'ABORTED' }
+      if (signal.aborted) return cancelled()
       const current = await readBytes(path, signal)
       if (current.inputSha256 !== identity.inputSha256 || current.byteLength !== identity.byteLength)
-        return { ...report, status: 'INCOMPLETE', reason: 'INPUT_CHANGED' }
+        return structuredClone({ ...report, status: 'INCOMPLETE', reason: 'INPUT_CHANGED' })
       if (signal.aborted) return cancelled()
       if (maxEntries && report.status === 'COMPLETE' && isHash(report.inputSha256)) {
         cache.set(key, report)
@@ -208,7 +227,9 @@ export function createInspector(maxEntries = 16) {
       }
       return structuredClone(report)
     } catch {
-      return signal.aborted ? cancelled() : { ...base, reason: 'READ_FAILED' }
+      return signal.aborted
+        ? cancelled()
+        : structuredClone({ ...(report ?? base), status: 'INCOMPLETE', reason: 'READ_FAILED' })
     } finally {
       if (dir) await rm(dir, { recursive: true, force: true })
     }

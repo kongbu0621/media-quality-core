@@ -68,6 +68,27 @@ export interface Inspection {
 export const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 export const isHash = (s: unknown): s is string => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s)
 
+const images = new Map([
+  ['png_pipe', 'png'],
+  ['jpeg_pipe', 'mjpeg'],
+  ['webp_pipe', 'webp'],
+])
+const videos = [['mov', 'mp4', 'm4a', '3gp', '3g2', 'mj2'], ['matroska', 'webm'], ['avi'], ['mpegts']]
+// Keep tool input formats and the report validator in sync.
+export const inputFormats = [...videos.flat(), ...images.keys()].join(',')
+export const imageCodec = (format: string | null) => (format === null ? null : (images.get(format) ?? null))
+export function videoFormat(format: string | null) {
+  if (typeof format !== 'string') return false
+  const aliases = format.split(',')
+  return (
+    new Set(aliases).size === aliases.length &&
+    videos.some((group) => aliases.every((v) => group.includes(v)))
+  )
+}
+
+export const streamClock = (base: unknown) =>
+  typeof base === 'string' ? /^([1-9]\d{0,15})\/([1-9]\d{0,15})$/.exec(base) : null
+
 const integer = (s: unknown): string | null =>
   typeof s === 'string' && /^-?\d{1,30}$/.test(s) ? s : Number.isSafeInteger(s) ? String(s) : null
 
@@ -83,7 +104,7 @@ export function decimal(value: unknown): Time | null {
 
 function duration(ticks: unknown, base: string | null): Time | null {
   const t = integer(ticks)
-  const pair = base?.match(/^([1-9]\d{0,15})\/([1-9]\d{0,15})$/)
+  const pair = streamClock(base)
   if (!t || !pair || BigInt(t) < 0) return null
   return {
     numerator: String(BigInt(t) * BigInt(pair[1]!)),

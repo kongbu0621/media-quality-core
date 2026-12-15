@@ -8,7 +8,7 @@ P0a 预发布版已实现本地媒体探测、抽样和逐流完整解码。无�
 
 ## 本地验证
 
-需要 Node.js 24 和 PATH 中的 ffprobe、ffmpeg。回归用例使用 FFmpeg 7.1 的 lavfi、mpeg4、AAC、PNG 及旋转参数。工具由调用方提供。
+需要 Node.js 24 和 PATH 中的 ffprobe、ffmpeg。回归用例使用 FFmpeg 7.1 的 lavfi、mpeg4、AAC、PNG、MJPEG、libwebp 及旋转参数。工具由调用方提供。
 
 ```sh
 npm ci
@@ -30,6 +30,22 @@ console.log(check(report, {primary:0, requireAudio:true}))
 检测对象为调用方可控的本地普通文件。每次请求用独立临时副本隔离解码，预留至少等于文件大小的临时空间，结束后清理。报告只含摘要和可用事实。默认逐进程超时 120 秒，长视频请显式设置 `timeoutMs`。SAMPLE 默认检查前 1000 毫秒，可指定 `sampleMs`。第二个参数可指定可信工具路径和流索引 `streams`，第三个参数为 AbortSignal。
 
 同一实例仅在字节、配置和工具链一致时共享检测。缓存位于内存，命中仍须读取输入并核对工具版本。`check` 另行要求全文件覆盖，列出多余、缺失、未知及未覆盖的流。检测时支持常见 MOV/MP4、Matroska/WebM、AVI、MPEG-TS 和单图 PNG/JPEG/WebP。不接收播放列表。非方形像素或无法确定的旋转不推测显示尺寸。没有响度或静音判定。
+
+## 核对视频与封面
+
+`inspect` 只报告本次检测的完成情况。即使检测完整读出了两帧，也不能当作单帧封面。调用 `check` 时可指定 `role: 'COVER'` 或 `role: 'VIDEO'`。无论是否指定用途，识别为 PNG、JPEG、WebP 的输入都要满足单图条件。视频选作封面、单图选作视频、附图或多帧图片均不能作为该用途通过。通用视频检查仍允许多条已完整检查的画面流。
+
+```js
+const cover = await pool.inspect('封面.png')
+const result = check(cover, {role: 'COVER', primary: 0, geometry: 'ENCODED', maxWidth: 1080, maxHeight: 1920})
+if (result.state !== 'ALLOW') console.log(result.issues)
+```
+
+- 若调用方已有选定文件的摘要与长度，传入 `expected: {sha256, byteLength}` 做绑定核对。旧报告不能替另一份文件判定损坏或超限。没有 `expected` 时只检查本报告。文件替换后需要重新检测。
+- 完整报告按流编号逐一核对清单、检测行、解码帧数与区间。检查不全或证据冲突时返回 `UNRESOLVED`。已确认损坏或有明确约束不符合时返回 `BLOCK`。使用方应只接受 `ALLOW`。探测和抽样完成都不足以通过。
+- 尺寸限制须指定 `primary` 及 `geometry`。显示尺寸按方形像素与旋转核对，不能替代编码尺寸。时长上限使用秒的整数分数，例如 `duration: {basis: 'PRIMARY_VIDEO', numerator: '5', denominator: '2'}` 表示不超过 2.5 秒。主画面须匹配指定流和输入时间基，`CONTAINER` 只用容器时长。
+- 完整检测对 PNG 启用 CRC 检查，并核对单帧 PNG、JPEG 的结束标记或 WebP 的 RIFF 长度。边界无法确认时返回 `INCOMPLETE`，包括某些带额外尾部数据的图片。无需按扩展名判断。该检查不保证发现所有损坏。
+- 只有 `SAMPLE` 接受 `sampleMs`。显式传入无效模式、空流列表或非数组流选择会抛出 `RangeError('INVALID_OPTIONS')`。取消时保留此前观测到的流证据，返回的报告均与缓存和其他订阅隔离。
 
 ## 职责范围
 
