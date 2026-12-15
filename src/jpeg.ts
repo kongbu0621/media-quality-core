@@ -1,4 +1,5 @@
 import { createReadStream } from 'node:fs'
+import { progressive } from './progressive.js'
 
 type Table = Map<number, number>
 type Tables = Map<number, Table>
@@ -118,10 +119,16 @@ function baseline(frame: Buffer, scan: Buffer, tables: Tables, interval: number,
 }
 
 // Track segment lengths so a thumbnail inside APP1 is not mistaken for
-// a second image. Progressive scans use marker checks plus FFmpeg decoding.
-export async function jpeg(file: string, bytes: number, signal: AbortSignal) {
+// a second image. Validate all scans before accepting the first true EOI.
+export async function jpeg(
+  file: string,
+  bytes: number,
+  signal: AbortSignal,
+  exif: (data: Buffer | null) => void = () => {}
+) {
   const tables: Tables = new Map()
   const seen = new Set<number>()
+  let progression: ReturnType<typeof progressive> = null
   let frame: Buffer | undefined,
     counter: ReturnType<typeof baseline> = null
   let interval = 0,
@@ -139,9 +146,14 @@ export async function jpeg(file: string, bytes: number, signal: AbortSignal) {
       if (remaining) {
         if (segment) segment[segment.length - remaining] = byte
         if (--remaining || !segment) continue
-        if (marker === 0xc0) {
-          if (frame || sawScan) return false
-          frame = segment
+        if (marker === 0xe1 && segment.toString('latin1', 0, 6) === 'Exif\0\0') exif(segment)
+        if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+          if (frame || sawScan || progression) return false
+          if (marker !== 0xc2) frame = segment
+          else {
+            progression = progressive(segment)
+            if (!progression) return false
+          }
         }
         if (marker === 0xc4 && !readTables(segment, tables)) return false
         if (marker === 0xdd) {
@@ -151,8 +163,8 @@ export async function jpeg(file: string, bytes: number, signal: AbortSignal) {
         if (marker === 0xda) {
           if (frame) {
             counter = baseline(frame, segment, tables, interval, seen)
-            if (!counter) return false
-          }
+          } else if (progression) counter = progression.scan(segment, tables, interval)
+          if (!counter) return false
           scanning = sawScan = true
         }
         continue
@@ -181,7 +193,12 @@ export async function jpeg(file: string, bytes: number, signal: AbortSignal) {
           if (counter && !counter.complete()) return false
           counter = null
           scanning = false
-          if (byte === 0xd9) return sawScan && position === bytes && (!frame || seen.size === frame[5])
+          if (byte === 0xd9)
+            return (
+              sawScan &&
+              position === bytes &&
+              (frame ? seen.size === frame[5] : progression?.complete() === true)
+            )
           if (byte === 0xd8) return false
           marker = byte
           state = 'high'
@@ -193,7 +210,9 @@ export async function jpeg(file: string, bytes: number, signal: AbortSignal) {
         case 'low':
           remaining = length + byte - 2
           if (remaining < 0 || position + remaining > bytes) return false
-          segment = [0xc0, 0xc4, 0xda, 0xdd].includes(marker) ? Buffer.alloc(remaining) : undefined
+          segment = [0xc0, 0xc1, 0xc2, 0xc4, 0xda, 0xdd, 0xe1].includes(marker)
+            ? Buffer.alloc(remaining)
+            : undefined
           if (segment && !remaining) return false
           state = 'body'
           break

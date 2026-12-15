@@ -1,4 +1,4 @@
-import { imageSpec, isHash, videoFormat } from './model.js'
+import { imageSpec, imageCheckVersion, isHash, videoFormat } from './model.js'
 import type { Inspection } from './model.js'
 import { coverage, dimension, fraction, index, positive, record, seconds, text } from './evidence.js'
 
@@ -109,26 +109,28 @@ export function check(r: Inspection, c: Constraints = {}) {
         rows[0]?.frames !== 1
       )
         issue('format', 'SINGLE_IMAGE_UNVERIFIED')
-      else if (r.status === 'COMPLETE' && r.mode === 'FULL' && r.imageIntegrity !== spec.integrity)
+      else if (
+        r.status === 'COMPLETE' &&
+        r.mode === 'FULL' &&
+        (r.imageIntegrity !== spec.integrity || r.imageCheckVersion !== imageCheckVersion)
+      )
         issue('imageIntegrity', 'IMAGE_RECHECK_REQUIRED')
       if (c.role === 'VIDEO') issue('format', 'UNEXPECTED_MEDIA')
     } else if (
       c.role === 'COVER' ||
       r.imageIntegrity !== undefined ||
+      r.imageCheckVersion !== undefined ||
       !videoFormat(r.format) ||
       !video.length
     )
       issue('format', 'UNEXPECTED_MEDIA')
+  }
 
-    if (c.requireAudio === true && !streams.some((s) => s?.kind === 'audio'))
-      issue(
-        'streamInventory',
-        'AUDIO_MISSING',
-        r.inventoryComplete === true &&
-          streams.length > 0 &&
-          streams.every((s) => record(s)) &&
-          !unknown.length
-      )
+  // Apply delivery limits only to a fully covered, current report. Once
+  // admitted, measurements remain independent (e.g. width vs height).
+  if (!issues.length) {
+    if (c.requireAudio === true && !streams.some((s) => s.kind === 'audio'))
+      issue('streamInventory', 'AUDIO_MISSING', true)
     const selected = streams.filter((s) => s?.index === c.primary)
     const primary =
       c.primary !== undefined &&

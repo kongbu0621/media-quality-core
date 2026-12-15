@@ -1,3 +1,4 @@
+import { crc32, deflateSync } from 'node:zlib'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
@@ -701,4 +702,204 @@ test('older display measurements need rechecking only for display constraints', 
   assert.equal(check(legacy, { primary: 0, maxWidth: 240, geometry: 'DISPLAY' }).state, 'UNRESOLVED')
   assert.equal(check(legacy, { primary: 0, maxWidth: 320, geometry: 'ENCODED' }).state, 'ALLOW')
   assert.equal(check(legacy).state, 'ALLOW')
+})
+
+const coverOptions = { role: 'COVER', primary: 0 }
+function pngChunk(name, body) {
+  const chunk = Buffer.alloc(12 + body.length)
+  chunk.writeUInt32BE(body.length)
+  chunk.write(name, 4)
+  body.copy(chunk, 8)
+  chunk.writeUInt32BE(crc32(chunk.subarray(4, -4)), chunk.length - 4)
+  return chunk
+}
+const png = (...chunks) =>
+  Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    pngChunk('IHDR', Buffer.from('00000008000000080802000000', 'hex')),
+    ...chunks,
+    pngChunk('IEND', Buffer.alloc(0)),
+  ])
+
+test('PNG chunk CRC and IEND cannot substitute for one complete zlib stream', async () => {
+  const bytes = deflateSync(Buffer.alloc(8 * (1 + 8 * 3)))
+  const data = (b) => pngChunk('IDAT', b)
+  const half = data(bytes.subarray(0, 4)),
+    rest = data(bytes.subarray(4))
+  const meta = pngChunk('tEXt', Buffer.from('a\0IDAT acTL'))
+  const ok = await inspectBytes('multi-idat', png(meta, half, rest))
+  assert.equal(check(ok, coverOptions).state, 'ALLOW')
+  const damaged = [
+    png(data(bytes.subarray(0, -1))),
+    png(data(bytes), data(bytes)),
+    png(half, meta, rest),
+    png(data(bytes), pngChunk('acTL', Buffer.from('0000000200000000', 'hex'))),
+    png(pngChunk('fcTL', Buffer.alloc(26)), data(bytes)),
+    png(data(bytes), pngChunk('fdAT', Buffer.alloc(16))),
+    png(data(bytes), pngChunk('XYZW', Buffer.alloc(1))),
+  ]
+  const pool = createInspector()
+  for (const [i, b] of damaged.entries()) {
+    const r = await inspectBytes('png-check-' + i, b, pool)
+    assert.notEqual(r.status, 'COMPLETE', String(i))
+    assert.notEqual(check(r, coverOptions).state, 'ALLOW')
+  }
+  assert.equal(pool.stats().cached, 0)
+})
+
+test('WebP alpha is present exactly once before a lossy image when declared', async () => {
+  const buf = still('transparent-struct.webp', 'libwebp', 'color=c=red@0.5:s=160x120,format=rgba')
+  const idx = buf.indexOf('ALPH')
+  assert.ok(idx > 0)
+  const length = buf.readUInt32LE(idx + 4)
+  const end = idx + 8 + length + (length % 2)
+  const [head, alpha, picture] = [buf.subarray(0, idx), buf.subarray(idx, end), buf.subarray(end)]
+  const noFlag = Buffer.from(head)
+  noFlag[20] &= ~16
+  for (const parts of [
+    [head, picture],
+    [head, picture, alpha],
+    [head, alpha, alpha, picture],
+    [noFlag, alpha, picture],
+  ]) {
+    const b = Buffer.concat(parts)
+    b.writeUInt32LE(b.length - 8, 4)
+    const r = await inspectBytes('invalid-alpha', b)
+    assert.notEqual(r.status, 'COMPLETE')
+    assert.notEqual(check(r, coverOptions).state, 'ALLOW')
+  }
+})
+
+// Two tables with one zero-valued symbol each, sixteen 8x8 gray blocks.
+// The DC and AC bands can be sent separately and refined one bit at a time.
+const progressive = (...scans) => {
+  const table = [1, ...Array(16).fill(0)]
+  return Buffer.from([
+    255,
+    216,
+    255,
+    219,
+    0,
+    67,
+    0,
+    ...Array(64).fill(1),
+    255,
+    194,
+    0,
+    11,
+    8,
+    0,
+    8,
+    0,
+    128,
+    1,
+    1,
+    17,
+    0,
+    255,
+    196,
+    0,
+    38,
+    0,
+    ...table,
+    16,
+    ...table,
+    ...scans.flatMap(([start, end, bits]) => [255, 218, 0, 8, 1, 1, 0, start, end, bits, 0, 0]),
+    255,
+    217,
+  ])
+}
+test('progressive JPEG requires complete ordered scans for all components', async () => {
+  const dc = [0, 0, 0],
+    ac = [1, 63, 0]
+  for (const valid of [
+    [dc, ac],
+    [[0, 0, 1], ac, [0, 0, 16]],
+    [dc, [1, 5, 0], [6, 63, 0]],
+  ]) {
+    const r = await inspectBytes('complete-progressive', progressive(...valid))
+    assert.equal(check(r, coverOptions).state, 'ALLOW')
+  }
+  for (const invalid of [[dc], [ac], [ac, dc], [dc, ac, ac], [[0, 0, 1], ac, [0, 0, 33]], [dc, [1, 62, 0]]]) {
+    const r = await inspectBytes('short-progressive', progressive(...invalid))
+    assert.notEqual(r.status, 'COMPLETE', JSON.stringify(invalid))
+    assert.notEqual(check(r, coverOptions).state, 'ALLOW')
+  }
+})
+
+test('EXIF orientation affects display once without changing encoded cover limits', async () => {
+  const data = still('landscape.jpg', 'mjpeg')
+  for (const orientation of [6, 8, 1, 3, 2, 5]) {
+    const app = Buffer.from('ffe1002245786966000049492a0008000000010012010300010000000600000000000000', 'hex')
+    app[28] = orientation
+    const r = await inspectBytes(
+      'exif-' + orientation,
+      Buffer.concat([data.subarray(0, 2), app, data.subarray(2)])
+    )
+    assert.equal(check(r, { ...coverOptions, geometry: 'ENCODED', maxHeight: 120 }).state, 'ALLOW')
+    const rotated = orientation === 6 || orientation === 8,
+      unsupported = orientation === 2 || orientation === 5
+    const v = r.streamInventory[0]
+    assert.deepEqual([v.width, v.height], [160, 120])
+    assert.deepEqual(
+      [v.displayWidth, v.displayHeight],
+      unsupported ? [null, null] : rotated ? [120, 160] : [160, 120]
+    )
+    const display = check(r, { ...coverOptions, geometry: 'DISPLAY', maxHeight: 120 })
+    assert.equal(display.state, unsupported ? 'UNRESOLVED' : rotated ? 'BLOCK' : 'ALLOW')
+  }
+})
+test('all three legacy image formats need the current full integrity checks', async () => {
+  for (const [ext, codec] of [
+    ['png', 'png'],
+    ['jpg', 'mjpeg'],
+    ['webp', 'libwebp'],
+  ]) {
+    const r = await inspectBytes('versioned-' + ext, still('versioned.' + ext, codec))
+    assert.equal(check(r, coverOptions).state, 'ALLOW')
+    for (const version of [undefined, 0, '4', -1]) {
+      const saved = JSON.parse(JSON.stringify({ ...r, imageCheckVersion: version }))
+      const d = check(saved, coverOptions)
+      assert.equal(d.state, 'UNRESOLVED')
+      assert.ok(d.issues.some((i) => i.code === 'IMAGE_RECHECK_REQUIRED'))
+    }
+  }
+})
+
+test('delivery constraints cannot block on obsolete, partial, or contradictory evidence', async () => {
+  const image = await inspectBytes('stale-coordinate', still('stale.jpg', 'mjpeg'))
+  const limit = { geometry: 'DISPLAY', primary: 0, maxWidth: 1, requireAudio: true }
+  assert.equal(check(image, limit).state, 'BLOCK')
+  const legacy = structuredClone(image)
+  delete legacy.imageCheckVersion
+  for (const r of [
+    legacy,
+    { ...image, imageIntegrity: 'WEBP_CHUNKS' },
+    { ...image, status: 'INCOMPLETE', reason: 'IMAGE_BOUNDARY' },
+    { ...fixture, checkedStreams: fixture.checkedStreams.slice(0, 1) },
+    { ...fixture, mode: 'SAMPLE' },
+    { ...fixture, toolchainDigest: '' },
+  ]) {
+    const d = check(r, limit)
+    assert.equal(d.state, 'UNRESOLVED', r.reason)
+    assert.ok(d.issues.every((i) => i.state === 'UNRESOLVED'))
+  }
+})
+
+// 16x16 grayscale gradient at quality 91. Six progressive scans, including
+// a refinement scan with an end-of-band run. No external fixture dependency.
+test('a final refinement scan still needs all its bits before the JPEG EOI', async () => {
+  const original = Buffer.from(
+    '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAgMDAwMDBAcFBAQEBAkGBwUHCgkLCwoJCgoM' +
+      'DREODAwQDAoKDhQPEBESExMTCw4UFhQSFhESExL/wgALCAAQABABAREA/8QAFgABAQEAAAAAAAAAAAAA' +
+      'AAAAAAcI/9oACAEBAAAAAa0yS//EABUQAQEAAAAAAAAAAAAAAAAAAAAW/9oACAEBAAEFAqZTKZTP/8QA' +
+      'FRABAQAAAAAAAAAAAAAAAAAAADL/2gAIAQEABj8CpSlP/8QAFhAAAwAAAAAAAAAAAAAAAAAAABHw/9oA' +
+      'CAEBAAE/IbZbLZbP/9oACAEBAAAAED//xAAUEAEAAAAAAAAAAAAAAAAAAAAg/9oACAEBAAE/EBtt/9k=',
+    'base64'
+  )
+  const short = Buffer.concat([original.subarray(0, -3), original.subarray(-2)])
+  assert.equal(check(await inspectBytes('gradient', original), coverOptions).state, 'ALLOW')
+  const r = await inspectBytes('lost-refinement-byte', short)
+  assert.notEqual(r.status, 'COMPLETE')
+  assert.notEqual(check(r, coverOptions).state, 'ALLOW')
 })

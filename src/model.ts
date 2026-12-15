@@ -66,12 +66,16 @@ export interface Inspection {
   format: string | null
   /** Present only after the matching FULL single-image checks succeeded. */
   imageIntegrity?: 'PNG_CRC_IEND' | 'JPEG_SCAN' | 'WEBP_CHUNKS' | 'JPEG_EOI' | 'WEBP_RIFF_SIZE'
+  /** The policy applied to the bytes, independent of the wire schema. */
+  imageCheckVersion?: number
   /** No loudness analysis is performed. */
   audioSignal: 'UNKNOWN'
 }
 export const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 export const isHash = (s: unknown): s is string => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s)
 
+// One revision for both the cache key and portable report checks.
+export const imageCheckVersion = 4
 const images = new Map<string, { codec: string; integrity: NonNullable<Inspection['imageIntegrity']> }>([
   ['png_pipe', { codec: 'png', integrity: 'PNG_CRC_IEND' }],
   ['jpeg_pipe', { codec: 'mjpeg', integrity: 'JPEG_SCAN' }],
@@ -162,20 +166,27 @@ function displayRotation(row: ProbeStream) {
     : null
 }
 
+export function setDisplay(row: Stream, rotation: number | null) {
+  row.rotation = rotation
+  if (rotation === null) delete row.displayTransformVerified
+  else row.displayTransformVerified = true
+  const known = rotation !== null && row.pixelAspect === '1:1'
+  const swap = rotation === 90 || rotation === 270
+  row.displayWidth = known ? (swap ? row.height : row.width) : null
+  row.displayHeight = known ? (swap ? row.width : row.height) : null
+}
+
 export function stream(row: ProbeStream): Stream {
   if (!Number.isSafeInteger(row.index) || row.index < 0) throw Error('BAD_INDEX')
   const width = size(row.width),
     height = size(row.height)
   const rotation = displayRotation(row)
   const pixelAspect = row.sample_aspect_ratio ?? null
-  // Only a square-pixel, unambiguous quarter turn has an exact integer display size here.
-  const known = rotation !== null && pixelAspect === '1:1'
-  const swap = rotation === 90 || rotation === 270
   const kind =
     row.codec_type && ['video', 'audio', 'subtitle', 'attachment', 'data'].includes(row.codec_type)
       ? row.codec_type
       : 'unknown'
-  return {
+  const result: Stream = {
     index: row.index,
     kind,
     codec: row.codec_name ?? null,
@@ -184,14 +195,15 @@ export function stream(row: ProbeStream): Stream {
     language: /^[a-z]{2,3}$/i.test(row.tags?.language ?? '') ? row.tags!.language! : null,
     width,
     height,
-    ...(rotation !== null ? { displayTransformVerified: true } : {}),
     rotation,
     pixelAspect,
-    displayWidth: known ? (swap ? height : width) : null,
-    displayHeight: known ? (swap ? width : height) : null,
+    displayWidth: null,
+    displayHeight: null,
     timeBase: row.time_base ?? null,
     startPts: integer(row.start_pts),
     streamDuration: duration(row.duration_ts, row.time_base ?? null),
     declaredFrames: integer(row.nb_frames),
   }
+  setDisplay(result, rotation)
+  return result
 }

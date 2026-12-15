@@ -4,10 +4,11 @@ import { lstat, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
-import { decimal, hash, imageSpec, isHash, stream } from './model.js'
+import { decimal, hash, imageSpec, imageCheckVersion, isHash, stream, setDisplay } from './model.js'
 import type { Inspection, Options } from './model.js'
 import { run, damaged, decode, inputArgs } from './process.js'
 import { imageBoundary } from './image.js'
+import { orientation } from './orientation.js'
 export type * from './model.js'
 export { check, type Constraints } from './check.js'
 
@@ -71,6 +72,12 @@ async function analyze(
     report.format = data.format?.format_name ?? null
     report.containerDuration = decimal(data.format?.duration)
     report.streamInventory = data.streams.map(stream)
+    const spec = imageSpec(report.format)
+    const image = spec && report.streamInventory.length === 1 ? report.streamInventory[0] : undefined
+    const transform = orientation(image?.rotation ?? null)
+    // A stream-only probe misses frame-level EXIF orientation. Do not
+    // expose guessed dimensions, even on cancellation or partial reads.
+    if (image) setDisplay(image, null)
     const indices = report.streamInventory.map((s) => s.index)
     if (new Set(indices).size !== indices.length) throw Error('DUPLICATE_INDEX')
     report.inventoryComplete = true
@@ -88,17 +95,18 @@ async function analyze(
     if (invalid) return { ...report, status: 'INVALID' as const, reason: invalid.reason }
     if (missing || wanted.length !== report.checkedStreams.length)
       return { ...report, reason: missing?.reason ?? 'STREAM_MISSING' }
-    const spec = imageSpec(report.format)
     if (
       report.mode === 'FULL' &&
       spec &&
-      report.streamInventory.length === 1 &&
-      report.streamInventory[0]?.codec === spec.codec &&
+      image &&
+      image.codec === spec.codec &&
       report.checkedStreams[0]?.frames === 1
     ) {
-      if (!(await imageBoundary(file, report.streamInventory[0], report.byteLength!, signal)))
+      if (!(await imageBoundary(file, image, report.byteLength!, signal, transform.accept)))
         return { ...report, reason: 'IMAGE_BOUNDARY' }
+      setDisplay(image, transform.result())
       report.imageIntegrity = spec.integrity
+      report.imageCheckVersion = imageCheckVersion
     }
     return { ...report, status: 'COMPLETE' as const, reason: 'REQUEST_COVERED' }
   } catch {
@@ -161,7 +169,7 @@ export function createInspector(maxEntries = 16) {
         sampleMs,
         streams,
         strict: true,
-        imageIntegrity: 3,
+        imageIntegrity: imageCheckVersion,
         displayMatrix: 1,
         timeout,
       }),

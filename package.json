@@ -17,8 +17,14 @@
     "dist/jpeg.d.ts",
     "dist/model.js",
     "dist/model.d.ts",
+    "dist/orientation.js",
+    "dist/orientation.d.ts",
+    "dist/png.js",
+    "dist/png.d.ts",
     "dist/process.js",
-    "dist/process.d.ts"
+    "dist/process.d.ts",
+    "dist/progressive.js",
+    "dist/progressive.d.ts"
   ],
   "exports": {
     ".": {
