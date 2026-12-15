@@ -6,3 +6,17 @@
 2. 首先打通库接口和薄 CLI 输出 JSON。验证正常、缺工具、不可读文件、尾部解码失败、取消、中文及含空格路径。命令行参数分项传递。
 3. 同一视频供两个调用目标时复用一次完整检查。修改文件、检测配置或工具版本后必须重新检查。工具缺失不得返回空问题清单冒充通过。
 4. 报告格式与检测器版本分开。新算法可增加可选字段。废弃字段或改变单位必须新建合同版本。旧报告仍可展示，缺少必要证据时重新检测。
+
+## 头部可读、尾部残缺的回归样本
+
+在新的临时目录运行以下命令。仅生成合成样本，要求 FFmpeg 具有 lavfi、mpeg4 和 AAC。最后一条用于观察严格解码失败。
+
+```sh
+ffmpeg -nostdin -v error -f lavfi -i testsrc2=s=320x240:r=25:d=2 -f lavfi -i sine=d=2 -map 0:v -map 1:a -c:v mpeg4 -q:v 6 -c:a aac -movflags +faststart ok.mp4
+node -e "const fs=require('node:fs'), b=fs.readFileSync('ok.mp4'); fs.writeFileSync('broken.mp4', b.subarray(0, Math.floor(b.length*2/3)),{flag:'wx'})"
+ffprobe -v error -show_entries stream=index,codec_type,duration,nb_frames -of json broken.mp4
+ffmpeg -nostdin -v error -i broken.mp4 -map 0:v:0 -map '0:a:0?' -f null -
+ffmpeg -nostdin -v error -xerror -i broken.mp4 -map 0:v:0 -map '0:a:0?' -f null -
+```
+
+在 FFmpeg 7.1.6 的一次 Linux 验证中，截断文件仍声明视频 2 秒、50 帧。普通解码报告错误但退出码为 0，严格模式非零。其他构建的诊断可能不同。验收要求是损坏样本不能被判完整，正常对照片须完成。另测旋转 90°、第二音轨损坏、无音轨、仅抽样、工具不可用和共享检测中途取消一个目标。
