@@ -1,0 +1,53 @@
+{
+  "name": "@kongbu0621/media-quality-core",
+  "version": "0.1.0-alpha.1",
+  "type": "module",
+  "files": [
+    "dist/check.js",
+    "dist/check.d.ts",
+    "dist/cli.js",
+    "dist/cli.d.ts",
+    "dist/container.js",
+    "dist/container.d.ts",
+    "dist/evidence.js",
+    "dist/evidence.d.ts",
+    "dist/image.js",
+    "dist/image.d.ts",
+    "dist/index.js",
+    "dist/index.d.ts",
+    "dist/jpeg.js",
+    "dist/jpeg.d.ts",
+    "dist/model.js",
+    "dist/model.d.ts",
+    "dist/orientation.js",
+    "dist/orientation.d.ts",
+    "dist/png.js",
+    "dist/png.d.ts",
+    "dist/process.js",
+    "dist/process.d.ts",
+    "dist/progressive.js",
+    "dist/progressive.d.ts"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "types": "./dist/index.d.ts",
+  "bin": {
+    "media-inspect": "dist/cli.js"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "prepack": "npm run build && node -e \"require('node:fs').chmodSync('dist/cli.js', 0o755)\""
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "typescript": "5.9.3"
+  }
+}
