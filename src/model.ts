@@ -10,6 +10,8 @@ export interface Options {
   timeoutMs?: number
   ffmpeg?: string
   ffprobe?: string
+  /** ImageMagick with WebP support for lossless data and compressed alpha. */
+  magick?: string
 }
 export interface Time {
   numerator: string
@@ -60,7 +62,7 @@ export interface Inspection {
   byteLength: number | null
   configDigest: string
   toolchainDigest: string
-  tools: { ffprobe: string | null; ffmpeg: string | null }
+  tools: { ffprobe: string | null; ffmpeg: string | null; magick?: string | null }
   mode: Mode
   sampleMs: number | null
   inventoryComplete: boolean
@@ -72,6 +74,8 @@ export interface Inspection {
   imageIntegrity?: 'PNG_CRC_IEND' | 'JPEG_SCAN' | 'WEBP_CHUNKS' | 'JPEG_EOI' | 'WEBP_RIFF_SIZE'
   /** The policy applied to the bytes, independent of the wire schema. */
   imageCheckVersion?: number
+  /** Which WebP data required a second lossless decoder, if any. */
+  webpLosslessPayload?: 'ALPH' | 'VP8L' | 'NONE'
   /** Present on FULL inspections of containers with explicit outer lengths. */
   containerIntegrity?: 'ISO_BOXES' | 'AVI_RIFF'
   /** No loudness analysis is performed. */
@@ -80,13 +84,18 @@ export interface Inspection {
 export const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 export const isHash = (s: unknown): s is string => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s)
 
-// One revision for both the cache key and portable report checks.
-export const imageCheckVersion = 6
-const images = new Map<string, { codec: string; integrity: NonNullable<Inspection['imageIntegrity']> }>([
-  ['png_pipe', { codec: 'png', integrity: 'PNG_CRC_IEND' }],
-  ['jpeg_pipe', { codec: 'mjpeg', integrity: 'JPEG_SCAN' }],
-  ['webp_pipe', { codec: 'webp', integrity: 'WEBP_CHUNKS' }],
+// The cache and portable reports use the same per-format revisions.
+const images = new Map<
+  string,
+  { codec: string; integrity: NonNullable<Inspection['imageIntegrity']>; version: number }
+>([
+  ['png_pipe', { codec: 'png', integrity: 'PNG_CRC_IEND', version: 6 }],
+  ['jpeg_pipe', { codec: 'mjpeg', integrity: 'JPEG_SCAN', version: 7 }],
+  ['webp_pipe', { codec: 'webp', integrity: 'WEBP_CHUNKS', version: 7 }],
 ])
+export const imageCheckVersions = Object.fromEntries(
+  [...images].map(([format, spec]) => [format, spec.version])
+)
 export const videos = [
   { aliases: ['mov', 'mp4', 'm4a', '3gp', '3g2', 'mj2'], integrity: 'ISO_BOXES' as const },
   { aliases: ['matroska', 'webm'], integrity: undefined },

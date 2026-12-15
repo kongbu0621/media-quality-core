@@ -1,8 +1,8 @@
 import { png } from './png.js'
 import { jpeg } from './jpeg.js'
 import { constants, copyFile, open, type FileHandle } from 'node:fs/promises'
-import { inputArgs, run } from './process.js'
-import type { Stream } from './model.js'
+import { inputArgs, run, verifyVP8 } from './process.js'
+import type { Inspection, Stream } from './model.js'
 
 // A decoder can stop after the first VP8 bitstream. Walk the RIFF chunk
 // boundaries independently, without buffering compressed data or metadata.
@@ -30,7 +30,7 @@ async function webp(
     flags = 0,
     metadata = 0
   let vp8: { start: number; end: number } | undefined
-  let padded: { start: number; end: number } | undefined
+  let lossless: { type: 'ALPH' | 'VP8L'; start: number; end: number } | undefined
   for (let pos = 12; pos < bytes; ) {
     if (!(await read(pos, 8))) return false
     const type = buf.toString('latin1', 0, 4)
@@ -38,6 +38,7 @@ async function webp(
     const start = pos + 8,
       end = start + length
     if (end > bytes) return false
+    if (pos === 12 && !['VP8 ', 'VP8L', 'VP8X'].includes(type)) return false
     if (type === 'VP8X') {
       if (pos !== 12 || length !== 10 || !(await read(start, 10))) return false
       flags = buf[0]!
@@ -52,8 +53,10 @@ async function webp(
       if (image || alpha || !(flags & 16) || length < 2) return false
       if (!(await read(start, 1))) return false
       const compression = buf[0]! & 3
-      if (compression > 1 || (compression === 0 && length !== 1 + row.width! * row.height!)) return false
-      if (compression === 1 && length % 2) padded = { start, end }
+      // ALPH has two reserved high bits and preprocessing methods 0 and 1.
+      if (buf[0]! & 0xe0 || compression > 1 || (compression === 0 && length !== 1 + row.width! * row.height!))
+        return false
+      if (compression === 1) lossless = { type, start, end }
       alpha = true
     } else if (type === 'ICCP' || type === 'XMP ') {
       if (!length || (type === 'ICCP' && image)) return false
@@ -70,7 +73,7 @@ async function webp(
       if (type === 'VP8 ' ? alpha !== Boolean(flags & 16) : alpha) return false
       if (image || length < (type === 'VP8 ' ? 10 : 5)) return false
       if (type === 'VP8 ') vp8 = { start, end }
-      else if (length % 2) padded = { start, end }
+      else lossless = { type, start, end }
       image = true
     }
     if (length % 2 && (!(await read(end, 1)) || buf[0] !== 0)) return false
@@ -78,13 +81,41 @@ async function webp(
   }
   const declaredMetadata = flags & (32 | 8 | 4) // ICC profile, EXIF, XMP
   if (!image || (declaredMetadata & ~metadata) !== 0) return false
-  return { vp8, padded }
+  return { vp8, lossless }
+}
+
+// FFmpeg can synthesize missing bits at EOF, even when there is no RIFF
+// padding. Force a separate libwebp decode and pixel signature, not a ping.
+async function verifyLossless(
+  binary: string,
+  file: string,
+  row: Stream,
+  signal: AbortSignal,
+  timeout: number
+) {
+  const result = await run(
+    binary,
+    ['-regard-warnings', 'webp:' + file, '-format', '%w %h %n %#', 'info:'],
+    signal,
+    timeout
+  )
+  if (result.failure) return result.failure
+  const frame = /^(\d+) (\d+) 1 [0-9a-f]{64}$/i.exec(result.out.trim())
+  if (
+    result.code !== 0 ||
+    result.error.trim() ||
+    !frame ||
+    Number(frame[1]) !== row.width ||
+    Number(frame[2]) !== row.height
+  )
+    return 'WEBP_LOSSLESS_UNVERIFIED'
+  return null
 }
 
 // Some decoders read the RIFF alignment byte as part of the lossless
 // stream. In a separate scratch copy, make that byte explicit and invert
 // it. A complete stream must yield the same pixels in both decodes.
-export async function verifyPadding(
+async function verifyPadding(
   binary: string,
   file: string,
   span: { start: number; end: number },
@@ -149,7 +180,7 @@ export async function verifyPadding(
 }
 
 // Always inspect the same isolated bytes as FFmpeg.
-export async function imageBoundary(
+async function imageBoundary(
   file: string,
   row: Stream,
   bytes: number,
@@ -165,4 +196,34 @@ export async function imageBoundary(
   } finally {
     await input.close()
   }
+}
+
+export async function verifyImage(
+  binary: { ffmpeg: string; magick: string },
+  file: string,
+  row: Stream,
+  report: Inspection,
+  signal: AbortSignal,
+  timeout: number,
+  exif: (data: Buffer | null) => void
+) {
+  const boundary = await imageBoundary(file, row, report.byteLength!, signal, exif)
+  if (!boundary) return 'IMAGE_BOUNDARY'
+  if (typeof boundary !== 'object') return null
+  const { vp8, lossless } = boundary
+  if (vp8) {
+    const reason = await verifyVP8(binary.ffmpeg, file, vp8, row, signal, timeout)
+    if (reason) return reason
+  }
+  if (lossless) {
+    if (!report.tools.magick) return 'WEBP_DECODER_UNAVAILABLE'
+    const reason = await verifyLossless(binary.magick, file, row, signal, timeout)
+    if (reason) return reason
+    if ((lossless.end - lossless.start) % 2) {
+      const padding = await verifyPadding(binary.ffmpeg, file, lossless, signal, timeout)
+      if (padding) return padding
+    }
+  }
+  report.webpLosslessPayload = lossless?.type ?? 'NONE'
+  return null
 }

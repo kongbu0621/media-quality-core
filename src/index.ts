@@ -8,7 +8,7 @@ import {
   decimal,
   hash,
   imageSpec,
-  imageCheckVersion,
+  imageCheckVersions,
   isHash,
   stream,
   setDisplay,
@@ -17,8 +17,8 @@ import {
 } from './model.js'
 import { containerBoundary } from './container.js'
 import type { Inspection, Options } from './model.js'
-import { run, damaged, decode, inputArgs, verifyGeometry, verifyVP8 } from './process.js'
-import { imageBoundary, verifyPadding } from './image.js'
+import { run, damaged, decode, inputArgs, verifyGeometry } from './process.js'
+import { verifyImage } from './image.js'
 import { orientation } from './orientation.js'
 export type * from './model.js'
 export { check, type Constraints } from './check.js'
@@ -34,9 +34,11 @@ async function readBytes(path: string, signal: AbortSignal, copy?: string) {
   if (!before.isFile()) throw Error('NOT_FILE')
   const digest = createHash('sha256')
   let size = 0
+  let prefix = ''
   const source = createReadStream(path, { signal })
   source.on('data', (chunk) => {
     size += chunk.length
+    if (copy && prefix.length < 16) prefix += chunk.toString('latin1', 0, 16 - prefix.length)
     digest.update(chunk)
   })
   if (copy) await pipeline(source, createWriteStream(copy, { flags: 'wx', mode: 0o600 }), { signal })
@@ -59,21 +61,22 @@ async function readBytes(path: string, signal: AbortSignal, copy?: string) {
     after.mtimeNs !== before.mtimeNs
   )
     throw new InputChanged()
-  return { inputSha256: digest.digest('hex'), byteLength: size }
+  return { inputSha256: digest.digest('hex'), byteLength: size, prefix }
 }
 
 async function version(binary: string, signal: AbortSignal, timeout: number, name: string) {
   const r = await run(binary, ['-version'], signal, timeout)
   const first = r.out.split(/\r?\n/, 1)[0]!
   const version = first.split(/\s+/)[2]
-  if (r.failure || r.code !== 0 || !first.startsWith(name + ' version ') || !version) return null
+  const label = name === 'magick' ? 'Version: ImageMagick ' : name + ' version '
+  if (r.failure || r.code !== 0 || !first.startsWith(label) || !version) return null
   return { version, fingerprint: hash([binary, r.out]) }
 }
 
 async function analyze(
   file: string,
   report: Inspection,
-  binary: { ffmpeg: string; ffprobe: string },
+  binary: { ffmpeg: string; ffprobe: string; magick: string },
   selected: number[] | null,
   timeout: number,
   signal: AbortSignal
@@ -147,19 +150,11 @@ async function analyze(
       image.codec === spec.codec &&
       report.checkedStreams[0]?.frames === 1
     ) {
-      const boundary = await imageBoundary(file, image, report.byteLength!, signal, transform.accept)
-      if (!boundary) return { ...report, reason: 'IMAGE_BOUNDARY' }
-      if (typeof boundary === 'object' && boundary.vp8) {
-        const reason = await verifyVP8(binary.ffmpeg, file, boundary.vp8, image, signal, timeout)
-        if (reason) return { ...report, reason }
-      }
-      if (typeof boundary === 'object' && boundary.padded) {
-        const reason = await verifyPadding(binary.ffmpeg, file, boundary.padded, signal, timeout)
-        if (reason) return { ...report, reason }
-      }
+      const reason = await verifyImage(binary, file, image, report, signal, timeout, transform.accept)
+      if (reason) return { ...report, reason }
       setDisplay(image, transform.result())
       report.imageIntegrity = spec.integrity
-      report.imageCheckVersion = imageCheckVersion
+      report.imageCheckVersion = spec.version
     }
     return { ...report, status: 'COMPLETE' as const, reason: 'REQUEST_COVERED' }
   } catch {
@@ -191,13 +186,19 @@ export function createInspector(maxEntries = 16) {
       Array.isArray(options) ||
       (options.streams !== undefined && !Array.isArray(options.streams)) ||
       (options.sampleMs !== undefined && (options.mode !== 'SAMPLE' || !positive(options.sampleMs))) ||
-      [options.ffmpeg, options.ffprobe].some((s) => s !== undefined && (typeof s !== 'string' || !s.trim()))
+      [options.ffmpeg, options.ffprobe, options.magick].some(
+        (s) => s !== undefined && (typeof s !== 'string' || !s.trim())
+      )
     )
       throw RangeError('INVALID_OPTIONS')
     const { mode = 'FULL', timeoutMs: timeout = 120000 } = options
     const sampleMs = mode === 'SAMPLE' ? (options.sampleMs ?? 1000) : null
     const streams = options.streams ? [...options.streams] : null
-    const binary = { ffprobe: options.ffprobe ?? 'ffprobe', ffmpeg: options.ffmpeg ?? 'ffmpeg' }
+    const binary = {
+      ffprobe: options.ffprobe ?? 'ffprobe',
+      ffmpeg: options.ffmpeg ?? 'ffmpeg',
+      magick: options.magick ?? 'magick',
+    }
     if (
       !['FULL', 'PROBE', 'SAMPLE'].includes(mode) ||
       !positive(timeout) ||
@@ -222,7 +223,7 @@ export function createInspector(maxEntries = 16) {
         sampleMs,
         streams,
         strict: true,
-        imageIntegrity: imageCheckVersion,
+        imageIntegrity: imageCheckVersions,
         containers: videos,
         displayMatrix: 1,
         frameGeometry: 1,
@@ -246,15 +247,22 @@ export function createInspector(maxEntries = 16) {
       if (signal.aborted) return cancelled()
       dir = await mkdtemp(join(tmpdir(), 'media-inspect-'))
       const input = join(dir, 'snapshot')
-      const identity = await readBytes(path, signal, input)
+      const { prefix, ...identity } = await readBytes(path, signal, input)
       Object.assign(base, identity)
       if (signal.aborted) return cancelled()
       if (!identity.byteLength) return { ...base, status: 'INVALID', reason: 'EMPTY_FILE' }
       const probe = await version(binary.ffprobe, signal, timeout, 'ffprobe')
       const decoder = mode === 'PROBE' ? null : await version(binary.ffmpeg, signal, timeout, 'ffmpeg')
+      // Fingerprint before sharing a job or using a cached result. VP8X
+      // can carry either kind of data, so only require the tool after
+      // parsing the actual chunks.
+      const candidate =
+        mode === 'FULL' && prefix.startsWith('RIFF') && ['WEBPVP8L', 'WEBPVP8X'].includes(prefix.slice(8))
+      const magick = candidate ? await version(binary.magick, signal, timeout, 'magick') : null
       if (signal.aborted) return cancelled()
       base.tools = { ffprobe: probe?.version ?? null, ffmpeg: decoder?.version ?? null }
-      base.toolchainDigest = hash([probe, decoder])
+      if (magick) base.tools.magick = magick.version
+      base.toolchainDigest = hash(candidate ? [probe, decoder, magick] : [probe, decoder])
       if (!probe || (!decoder && mode !== 'PROBE')) return { ...base, reason: 'TOOL_UNAVAILABLE' }
       const key = hash([identity, base.configDigest, base.toolchainDigest])
       report = cache.get(key)

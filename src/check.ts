@@ -1,4 +1,4 @@
-import { imageSpec, imageCheckVersion, isHash, videoSpec } from './model.js'
+import { imageSpec, isHash, videoSpec } from './model.js'
 import type { Inspection } from './model.js'
 import { coverage, dimension, fraction, index, positive, record, seconds, text } from './evidence.js'
 
@@ -28,6 +28,11 @@ const keys: readonly string[] = [
   'geometry',
   'duration',
 ] satisfies (keyof Constraints)[]
+
+function webpVerified(r: Inspection) {
+  const payload = r.webpLosslessPayload
+  return payload === 'NONE' || ((payload === 'VP8L' || payload === 'ALPH') && text(r.tools?.magick))
+}
 
 export function check(r: Inspection, c: Constraints = {}) {
   const issues: { path: string; code: string; state: 'BLOCK' | 'UNRESOLVED' }[] = []
@@ -89,6 +94,7 @@ export function check(r: Inspection, c: Constraints = {}) {
       !text(r.inspector) ||
       !text(r.tools?.ffprobe) ||
       !text(r.tools?.ffmpeg) ||
+      (r.tools.magick !== undefined && !text(r.tools.magick)) ||
       r.reason !== 'REQUEST_COVERED' ||
       r.sampleMs !== null)
   )
@@ -98,6 +104,7 @@ export function check(r: Inspection, c: Constraints = {}) {
     const video = streams.filter((s) => s?.kind === 'video' && s.attached === false)
     const spec = imageSpec(r.format)
     const container = videoSpec(r.format)
+    if (spec?.codec !== 'webp' && r.webpLosslessPayload !== undefined) issue('format', 'CONFLICTING_REPORT')
     if (container?.integrity !== 'AVI_RIFF' && streams.some((s) => s?.aviTimingSlots !== undefined))
       issue('streamInventory', 'CONFLICTING_REPORT')
     if (spec) {
@@ -116,7 +123,9 @@ export function check(r: Inspection, c: Constraints = {}) {
       else if (
         r.status === 'COMPLETE' &&
         r.mode === 'FULL' &&
-        (r.imageIntegrity !== spec.integrity || r.imageCheckVersion !== imageCheckVersion)
+        (r.imageIntegrity !== spec.integrity ||
+          r.imageCheckVersion !== spec.version ||
+          (spec.codec === 'webp' && !webpVerified(r)))
       )
         issue('imageIntegrity', 'IMAGE_RECHECK_REQUIRED')
       if (c.role === 'VIDEO') issue('format', 'UNEXPECTED_MEDIA')

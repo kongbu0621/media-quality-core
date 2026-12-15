@@ -3,6 +3,7 @@ import { progressive } from './progressive.js'
 
 type Table = Map<number, number>
 type Tables = Map<number, Table>
+const parsedMarkers = new Set([0xc0, 0xc1, 0xc2, 0xc4, 0xda, 0xdb, 0xdd, 0xe1])
 
 // A standalone JPEG cannot borrow quantization tables from an earlier
 // frame. Tables can be grouped, or defined between component scans.
@@ -24,15 +25,18 @@ function readTables(data: Buffer, tables: Tables) {
   for (let p = 0; p < data.length; ) {
     if (p + 17 > data.length) return false
     const id = data[p++]!
+    if ((id & 0xec) !== 0) return false // DC or AC, table 0 to 3.
     const table: Table = new Map()
     let code = 1,
       value = p + 16
     for (let bits = 1; bits <= 16; bits++) {
       code *= 2
       const count = data[p++]!
-      if (code + count > 2 ** (bits + 1) || value + count > data.length) return false
+      // A JPEG code cannot consist entirely of ones (alignment padding).
+      if (code + count >= 2 ** (bits + 1) || value + count > data.length) return false
       for (let n = 0; n < count; n++) table.set(code++, data[value++]!)
     }
+    if (!table.size || table.size > 256) return false
     tables.set(id, table)
     p = value
   }
@@ -226,7 +230,9 @@ export async function jpeg(
               position === bytes &&
               (frame ? seen.size === frame[5] : progression?.complete() === true)
             )
-          if (byte === 0xd8) return false
+          // Only APPn and COM may be skipped without interpreting the
+          // segment. Don't treat unknown coding markers as metadata.
+          if (!(byte >= 0xe0 && byte <= 0xef) && byte !== 0xfe && !parsedMarkers.has(byte)) return false
           marker = byte
           state = 'high'
           break
@@ -237,9 +243,7 @@ export async function jpeg(
         case 'low':
           remaining = length + byte - 2
           if (remaining < 0 || position + remaining > bytes) return false
-          segment = [0xc0, 0xc1, 0xc2, 0xc4, 0xda, 0xdb, 0xdd, 0xe1].includes(marker)
-            ? Buffer.alloc(remaining)
-            : undefined
+          segment = parsedMarkers.has(marker) ? Buffer.alloc(remaining) : undefined
           if (segment && !remaining) return false
           state = 'body'
           break

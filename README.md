@@ -8,7 +8,11 @@ P0a 预发布版已实现本地媒体探测、抽样和逐流完整解码。无�
 
 ## 本地验证
 
-需要 Node.js 24 和 PATH 中的 ffprobe、ffmpeg。回归用例使用 FFmpeg 7.1 的 lavfi、mpeg4、mpeg2video、AAC、PNG、MJPEG、libwebp 及旋转参数。工具由调用方提供。有损 WebP 的 FULL 检查还需要同一份 FFmpeg 支持 libvpx 的 VP8 解码、image2pipe 和 subfile。缺少该能力或复核失败时返回未完成，不会退回较弱的检查。带奇数长度 VP8L 或压缩透明层的 WebP 还会用 framehash 复核像素。
+需要 Node.js 24 和 PATH 中的 ffprobe、ffmpeg。回归用例使用 FFmpeg 7.1 的 lavfi、mpeg4、mpeg2video、AAC、PNG、MJPEG、libwebp 及旋转参数。工具由调用方提供。
+
+- 有损 WebP 的 FULL 检查还需要同一份 FFmpeg 支持 libvpx 的 VP8 解码、image2pipe 和 subfile。
+- 无损 WebP（VP8L）和带压缩透明层（ALPH）的 WebP 在 FULL 检查时需要支持 WebP 的 ImageMagick，默认命令为 `magick`。库调用可通过 `options.magick` 指定可信可执行文件路径。完整测试套件也需要此工具。视频、PNG、JPEG 和不含无损数据的 WebP 无此要求。
+- 无法取得工具版本时报告 `WEBP_DECODER_UNAVAILABLE`，独立解码无法确认单帧和尺寸时报告 `WEBP_LOSSLESS_UNVERIFIED`。两种情况均为未完成。带奇数长度 VP8L 或压缩透明层的 WebP 还会用 framehash 复核像素。
 
 ```sh
 npm ci
@@ -48,7 +52,7 @@ if (result.state !== 'ALLOW') console.log(result.issues)
 - 单张图片完整检测会核对 PNG 数据块、压缩流、行过滤器和调色板索引，JPEG 标记、量化表及顺序式或渐进式扫描，以及 WebP 数据块、透明层与画布。对有损 WebP 另取 VP8 数据复核，无法确认解码结果时返回 `WEBP_VP8_UNVERIFIED`。无法排除填充字节影响像素时返回 `WEBP_PADDING_UNVERIFIED`。无法确认完整时不放行。可正常显示但未传完全部频段或精度的渐进式 JPEG 也可能需要复核。检测不能证明像素从未改变。
 - 图片完整检查会比对探测值和未经自动旋转的解码尺寸，并检查 PNG 的灰度或 RGB 透明色是否在位深范围内。EXIF 旋转只应用一次，不改编码宽高。镜像、方向冲突或方向不明时，显示尺寸保持未知。平台使用编码尺寸时仍可独立判定。
 - FULL 还检查 MP4/MOV 系列顶层数据块和 AVI 外层长度。内嵌单帧附图独立记录解码结果。带附图的文件交付检查返回 `UNRESOLVED`，请核对轨道并单独选择封面。
-- 复用历史报告时先运行 `check`。单图检查类型和 `imageCheckVersion` 均须匹配。MP4/MOV 系列和 AVI 还需匹配的 `containerIntegrity`。遇到 `IMAGE_RECHECK_REQUIRED` 或 `CONTAINER_RECHECK_REQUIRED`，请用原文件重新执行 FULL。不要手工补写版本。绑定、覆盖、完整性或用途不满足交付前提时，不再依据该报告判定尺寸、时长超限或需要的音轨缺失。
+- 复用历史报告时先运行 `check`。单图检查类型和 `imageCheckVersion` 按格式匹配。PNG 沿用第 6 版，JPEG 和 WebP 需要第 7 版。WebP 还须有 `webpLosslessPayload`，有无损数据时须保留 `tools.magick`。MP4/MOV 系列和 AVI 还需匹配的 `containerIntegrity`。遇到 `IMAGE_RECHECK_REQUIRED` 或 `CONTAINER_RECHECK_REQUIRED`，请用原文件重新执行 FULL。不要手工补写版本。绑定、覆盖、完整性或用途不满足交付前提时，不再依据该报告判定尺寸、时长超限或需要的音轨缺失。
 - 只有 `SAMPLE` 接受 `sampleMs`。显式传入无效模式、空流列表或非数组流选择会抛出 `RangeError('INVALID_OPTIONS')`。取消时保留此前观测到的流证据，返回的报告均与缓存和其他订阅隔离。
 
 ## 职责范围

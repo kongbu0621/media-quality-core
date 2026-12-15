@@ -671,6 +671,32 @@ test('a baseline JPEG with an intact EOI still needs enough data to finish its f
   assert.notEqual(check(r, { role: 'COVER' }).state, 'ALLOW')
 })
 
+test('JPEG Huffman tables must leave the all-ones code unused', async () => {
+  // One grayscale block, zero DC and EOB. The extra codes are never read.
+  const segment = (id, data) => Buffer.from([255, id, 0, data.length + 2, ...data])
+  const table = (bits, count) => {
+    const counts = Array(16).fill(0)
+    counts[bits - 1] = count
+    return [...counts, ...Array.from({ length: count }, (_, i) => i)]
+  }
+  for (const bits of [1, 2])
+    for (const ac of [false, true])
+      for (const full of [false, true]) {
+        const codes = table(bits, 2 ** bits - (full ? 0 : 1))
+        const zero = table(1, 1)
+        const bytes = Buffer.concat([
+          Buffer.from([255, 216]),
+          segment(0xdb, [0, ...Array(64).fill(1)]),
+          segment(0xc0, [8, 0, 8, 0, 8, 1, 1, 17, 0]),
+          segment(0xc4, [0, ...(ac ? zero : codes), 16, ...(ac ? codes : zero)]),
+          segment(0xda, [1, 1, 0, 0, 63, 0]),
+          Buffer.from([255 >>> (bits + 1), 255, 217]),
+        ])
+        const r = await inspectBytes('huffman', bytes)
+        assert.equal(check(r, coverOptions).state === 'ALLOW', !full)
+        if (full) assert.equal(r.imageIntegrity, undefined)
+      }
+})
 test('JPEG restart markers separate complete intervals in sequence', async () => {
   // Two 8x8 grayscale blocks. Each uses a one-bit DC zero, one-bit end of
   // block and six alignment bits. The restart interval is one block.
@@ -1398,6 +1424,138 @@ if(args.includes('libvpx')){
   }
 )
 
+// Generated 13x44 lossless and 120x160 lossy gradients. In each case
+// deleting one byte of compressed data leaves an even-sized chunk.
+const lossless = Buffer.from(
+  'UklGRlAAAABXRUJQVlA4TEMAAAAvDMAKALmM6H/souDR/4Datm0YO8n/Z/cyK0jbgEXdnf9Q27YNY28l9QwQcGnXBb0R2WZZmd2ZMp2ZnzzwYZsrPwEAAA==',
+  'base64'
+)
+const alphaPlane = Buffer.from(
+  'UklGRtYAAABXRUJQVlA4WAoAAAAQAAAAdwAAnwAAQUxQSDsAAAABuYzof0BB2zZM+YNeEey/iAlQ27YN45SJs49g0DpCbSjO774iddUb7z9ZQKSueuP9JwuI1FVvXM8EAABWUDggdAAAAPAHAJ0BKngAoAA+kUihTKWkIyIgaACwEglpbuF1UQJcB+AAADuh1VJsmIdVSbJiHVUmyYh1VJsmIdVSbJiHVUmyYh1VJsmFgAD+/pZv//6yv5lfzK/3yP//G7cYb769LC5X1b/30qiGep936w1ozNCAAAAA',
+  'base64'
+)
+
+test('WebP cannot complete an even-sized lossless stream or alpha plane with missing bits', async () => {
+  const pool = createInspector()
+  for (const [data, kind] of [
+    [lossless, 'VP8L'],
+    [alphaPlane, 'ALPH'],
+  ]) {
+    const p = data.indexOf(kind)
+    const length = data.readUInt32LE(p + 4)
+    const end = p + 8 + length
+    const cut = Buffer.concat([data.subarray(0, end - 1), data.subarray(end + 1)])
+    cut.writeUInt32LE(cut.length - 8, 4)
+    cut.writeUInt32LE(length - 1, p + 4)
+    const r = await inspectBytes('short-plane', cut, pool)
+    assert.notEqual(check(r, coverOptions).state, 'ALLOW', kind)
+    assert.equal(r.imageIntegrity, undefined)
+    assert.equal(pool.stats().cached, 0)
+  }
+  for (const data of [lossless, alphaPlane]) {
+    const r = await inspectBytes('full-plane', data, pool)
+    assert.equal(check(r, coverOptions).state, 'ALLOW', r.reason)
+    assert.ok(r.tools.magick)
+    assert.equal(r.webpLosslessPayload, data === lossless ? 'VP8L' : 'ALPH')
+    const saved = JSON.parse(JSON.stringify(r))
+    delete saved.tools.magick
+    assert.equal(check(saved, coverOptions).state, 'UNRESOLVED')
+    delete r.webpLosslessPayload
+    assert.equal(check(r, coverOptions).state, 'UNRESOLVED')
+    assert.deepEqual(readFileSync(file('full-plane')), data)
+  }
+})
+test('WebP requires a valid first chunk and valid alpha preprocessing', async () => {
+  const extra = Buffer.from('4a554e4b020000000102', 'hex')
+  const pool = createInspector()
+  for (const data of [lossless, still('first-chunk.webp', 'libwebp')]) {
+    const b = Buffer.concat([data.subarray(0, 12), extra, data.subarray(12)])
+    b.writeUInt32LE(b.length - 8, 4)
+    assert.notEqual(check(await inspectBytes('leading', b, pool), coverOptions).state, 'ALLOW')
+  }
+  for (const flags of [32, 48, 64, 128]) {
+    const b = Buffer.from(alphaPlane)
+    b[b.indexOf('ALPH') + 8] |= flags
+    assert.notEqual(check(await inspectBytes('reserved', b, pool), coverOptions).state, 'ALLOW')
+  }
+  assert.equal(pool.stats().cached, 0)
+  const valid = Buffer.from(alphaPlane)
+  valid[valid.indexOf('ALPH') + 8] |= 16
+  assert.equal(check(await inspectBytes('preprocessed', valid), coverOptions).state, 'ALLOW')
+})
+test('only changed image policies require a new FULL inspection', async () => {
+  for (const [bytes, changed] of [
+    [still('versioned6.png', 'png'), false],
+    [still('versioned6.jpg', 'mjpeg'), true],
+    [lossless, true],
+  ]) {
+    const r = await inspectBytes('saved', bytes)
+    assert.equal(check(r, coverOptions).state, 'ALLOW')
+    const old = { ...r, imageCheckVersion: 6 }
+    const d = check(old, { ...coverOptions, geometry: 'ENCODED', maxWidth: 1 })
+    assert.equal(d.state, changed ? 'UNRESOLVED' : 'BLOCK')
+    if (changed) assert.equal(d.issues[0].code, 'IMAGE_RECHECK_REQUIRED')
+  }
+})
+test('a missing WebP decoder cannot reuse success and unrelated inputs still work', async () => {
+  const pool = createInspector()
+  const path = file('checked-lossless.webp')
+  writeFileSync(path, lossless)
+  const good = await pool.inspect(path)
+  assert.equal(check(good, coverOptions).state, 'ALLOW')
+  const magick = file('missing-image-tool')
+  for (let i = 0; i < 2; i++) {
+    const r = await pool.inspect(path, { magick })
+    assert.equal(r.reason, 'WEBP_DECODER_UNAVAILABLE')
+    assert.equal(r.status, 'INCOMPLETE')
+    assert.equal(r.imageIntegrity, undefined)
+    assert.notEqual(r.toolchainDigest, good.toolchainDigest)
+  }
+  assert.equal(pool.stats().runs, 3)
+  assert.equal(pool.stats().cached, 1)
+  assert.deepEqual(await pool.inspect(path), good)
+  for (const other of [
+    ok,
+    make('simple.webp', '-f', 'lavfi', '-i', 'color=s=64x64', '-frames:v', '1', '-c:v', 'libwebp'),
+  ]) {
+    const r = await pool.inspect(other, { magick })
+    assert.equal(check(r).state, 'ALLOW')
+    assert.equal(r.tools.magick, undefined)
+  }
+  await assert.rejects(inspect(path, { magick: '  ' }), RangeError)
+})
+test('lossless verification requires actual pixel output and drains on cancellation', async () => {
+  const path = file('cancel-lossless.webp')
+  writeFileSync(path, lossless)
+  const pool = createInspector()
+  const marker = file('lossless-check')
+  let script
+  await withStage(
+    (binary, args) => binary === 'magick' && args.includes('info:'),
+    () => script,
+    async () => {
+      for (const output of ['13 44 1', '1 1 1 ' + 'a'.repeat(64), '13 44 2 ' + 'a'.repeat(64)]) {
+        script = 'console.log(' + JSON.stringify(output) + ')'
+        const r = await pool.inspect(path)
+        assert.equal(r.reason, 'WEBP_LOSSLESS_UNVERIFIED')
+        assert.equal(r.webpLosslessPayload, undefined)
+        assert.equal(check(r, coverOptions).state, 'UNRESOLVED')
+      }
+      script = "require('node:fs').writeFileSync(" + JSON.stringify(marker) + ",''); setInterval(()=>{},1000)"
+      const c = new AbortController()
+      const pending = pool.inspect(path, { timeoutMs: 8000 }, c.signal)
+      for (let i = 0; i < 800 && !existsSync(marker); i++) await wait(5)
+      c.abort()
+      const r = await pending
+      assert.ok(existsSync(marker))
+      assert.equal(r.status, 'CANCELLED')
+      assert.equal(r.checkedStreams[0].frames, 1)
+      assert.equal(r.imageIntegrity, undefined)
+      assert.deepEqual(pool.stats(), { runs: 4, active: 0, subscribers: 0, cached: 0 })
+    }
+  )
+  assert.equal(check(await pool.inspect(path), coverOptions).state, 'ALLOW')
+})
 test('VP8L must decode independently of its RIFF padding', async () => {
   // Generated 25x24 and 91x75 gradients. The first stream ends at an odd
   // byte. The second needs its final byte to reconstruct the last pixels.
