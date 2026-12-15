@@ -1,0 +1,147 @@
+import { createHash } from 'node:crypto'
+
+export type Mode = 'PROBE' | 'SAMPLE' | 'FULL'
+export type Status = 'COMPLETE' | 'INCOMPLETE' | 'INVALID' | 'CANCELLED'
+export interface Options {
+  mode?: Mode
+  /** Sample a prefix, in milliseconds. */
+  sampleMs?: number
+  streams?: readonly number[]
+  timeoutMs?: number
+  ffmpeg?: string
+  ffprobe?: string
+}
+export interface Time {
+  numerator: string
+  denominator: string
+  unit: 's'
+  source: 'duration_ts' | 'format.duration'
+}
+export interface Stream {
+  index: number
+  kind: 'video' | 'audio' | 'subtitle' | 'attachment' | 'data' | 'unknown'
+  attached: boolean
+  default: boolean
+  codec: string | null
+  language: string | null
+  width: number | null
+  height: number | null
+  displayWidth: number | null
+  displayHeight: number | null
+  rotation: number | null
+  pixelAspect: string | null
+  timeBase: string | null
+  startPts: string | null
+  streamDuration: Time | null
+  declaredFrames: string | null
+}
+export interface Coverage {
+  index: number
+  mode: Mode
+  status: Status
+  reason: string
+  frames: number
+  exitCode: number | null
+  /** Decoded range in framecrc output time base, not playback duration. */
+  range: { start: string; end: string; timeBase: string } | null
+}
+export interface Inspection {
+  schema: 'Inspection/v1'
+  inspector: string
+  status: Status
+  reason: string
+  inputSha256: string | null
+  byteLength: number | null
+  configDigest: string
+  toolchainDigest: string
+  tools: { ffprobe: string | null; ffmpeg: string | null }
+  mode: Mode
+  sampleMs: number | null
+  inventoryComplete: boolean
+  streamInventory: Stream[]
+  checkedStreams: Coverage[]
+  containerDuration: Time | null
+  format: string | null
+  /** No loudness analysis is performed. */
+  audioSignal: 'UNKNOWN'
+}
+export const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+export const isHash = (s: unknown): s is string => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s)
+
+const integer = (s: unknown): string | null =>
+  typeof s === 'string' && /^-?\d{1,30}$/.test(s) ? s : Number.isSafeInteger(s) ? String(s) : null
+
+export function decimal(value: unknown): Time | null {
+  if (typeof value !== 'string' || !/^\d{1,20}(\.\d{1,12})?$/.test(value)) return null
+  return {
+    numerator: BigInt(value.replace('.', '')).toString(),
+    denominator: String(10n ** BigInt(value.split('.')[1]?.length ?? 0)),
+    unit: 's',
+    source: 'format.duration',
+  }
+}
+
+function duration(ticks: unknown, base: string | null): Time | null {
+  const t = integer(ticks)
+  const pair = base?.match(/^([1-9]\d{0,15})\/([1-9]\d{0,15})$/)
+  if (!t || !pair || BigInt(t) < 0) return null
+  return {
+    numerator: String(BigInt(t) * BigInt(pair[1]!)),
+    denominator: pair[2]!,
+    unit: 's',
+    source: 'duration_ts',
+  }
+}
+const size = (n: unknown) => (typeof n === 'number' && Number.isSafeInteger(n) && n > 0 ? n : null)
+type ProbeStream = {
+  index: number
+  codec_type?: Stream['kind']
+  codec_name?: string
+  disposition?: { default?: number; attached_pic?: number }
+  side_data_list?: { rotation?: number; displaymatrix?: string }[]
+  tags?: { language?: string; rotate?: string }
+  width?: number
+  height?: number
+  sample_aspect_ratio?: string
+  time_base?: string
+  start_pts?: unknown
+  duration_ts?: unknown
+  nb_frames?: unknown
+}
+export function stream(row: ProbeStream): Stream {
+  if (!Number.isSafeInteger(row.index) || row.index < 0) throw Error('BAD_INDEX')
+  const width = size(row.width),
+    height = size(row.height)
+  const transforms = row.side_data_list?.filter((s) => s.rotation !== undefined || s.displaymatrix) ?? []
+  const angle = transforms.length ? transforms[0]?.rotation : Number(row.tags?.rotate ?? 0)
+  const rotation =
+    angle !== undefined && transforms.length < 2 && Number.isInteger(angle) && angle % 90 === 0
+      ? ((angle % 360) + 360) % 360
+      : null
+  const pixelAspect = row.sample_aspect_ratio ?? null
+  // Only a square-pixel, unambiguous quarter turn has an exact integer display size here.
+  const known = rotation !== null && pixelAspect === '1:1'
+  const swap = rotation === 90 || rotation === 270
+  const kind =
+    row.codec_type && ['video', 'audio', 'subtitle', 'attachment', 'data'].includes(row.codec_type)
+      ? row.codec_type
+      : 'unknown'
+  return {
+    index: row.index,
+    kind,
+    codec: row.codec_name ?? null,
+    attached: row.disposition?.attached_pic === 1,
+    default: row.disposition?.default === 1,
+    language: /^[a-z]{2,3}$/i.test(row.tags?.language ?? '') ? row.tags!.language! : null,
+    width,
+    height,
+    rotation,
+    pixelAspect,
+    displayWidth: known ? (swap ? height : width) : null,
+    displayHeight: known ? (swap ? width : height) : null,
+    timeBase: row.time_base ?? null,
+    startPts: integer(row.start_pts),
+    streamDuration: duration(row.duration_ts, row.time_base ?? null),
+    declaredFrames: integer(row.nb_frames),
+  }
+}
