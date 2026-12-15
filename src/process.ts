@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { agreesWithAspect } from './orientation.js'
 import { displayRotation, inputFormats, setDisplay, type Coverage, type Mode, type Stream } from './model.js'
 
 const maxOutput = 2 * 1024 * 1024
@@ -216,6 +217,7 @@ export async function decode(
   signal: AbortSignal,
   timeout: number
 ): Promise<Coverage> {
+  let aspect: [number, number] | null | undefined
   let frames = 0,
     first = 0n,
     end = 0n,
@@ -228,6 +230,10 @@ export async function decode(
       const header = s.match(/^#tb 0:\s*(\d{1,16}\/\d{1,16})$/)
       if (!header || unit) malformed = true
       else unit = header[1]!
+    }
+    if (image && s.startsWith('#sar ')) {
+      const sar = s.match(/^#sar 0:\s*([1-9]\d{0,9})\/([1-9]\d{0,9})$/)
+      aspect = sar && aspect === undefined ? [Number(sar[1]), Number(sar[2])] : null
     }
     if (image && s.startsWith('#dimensions ')) {
       const size = s.match(/^#dimensions 0:\s*(\d+x\d+)$/)
@@ -287,6 +293,8 @@ export async function decode(
   if (mode === 'FULL') {
     if (image && dimensions !== row.width + 'x' + row.height)
       return summary('INCOMPLETE', 'IMAGE_DIMENSIONS_UNVERIFIED', code)
+    // A missing or inconsistent aspect does not change encoded dimensions.
+    if (image && !agreesWithAspect(row.pixelAspect, aspect)) row.pixelAspect = null
     // MP4 cover art commonly inherits the entire movie's duration. Its
     // decoded still does not need to span the movie's playback clock.
     if (row.attached && row.kind === 'video')

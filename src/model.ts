@@ -74,6 +74,8 @@ export interface Inspection {
   imageIntegrity?: 'PNG_CRC_IEND' | 'JPEG_SCAN' | 'WEBP_CHUNKS' | 'JPEG_EOI' | 'WEBP_RIFF_SIZE'
   /** The policy applied to the bytes, independent of the wire schema. */
   imageCheckVersion?: number
+  /** FULL compared probe, decoded aspect and any PNG/JFIF density declarations. */
+  imageAspectChecked?: true
   /** Which WebP data required a second lossless decoder, if any. */
   webpLosslessPayload?: 'ALPH' | 'VP8L' | 'NONE'
   /** Present on FULL inspections of containers with explicit outer lengths. */

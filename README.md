@@ -45,12 +45,14 @@ const result = check(cover, {role: 'COVER', primary: 0, geometry: 'ENCODED', max
 if (result.state !== 'ALLOW') console.log(result.issues)
 ```
 
-- 若调用方已有选定文件的摘要与长度，传入 `expected: {sha256, byteLength}` 做绑定核对。旧报告不能替另一份文件判定损坏或超限。没有 `expected` 时只检查本报告。复制和最终回读均核对读取前后的文件身份、大小及时间戳。检测到文件替换、最终回读失败或检测取消时，保留已观测的事实，但不据此判定当前文件超限。报告不能保证调用方在检测结束后再次打开的路径仍指向原内容。
+- 若调用方已有选定文件的摘要与长度，传入 `expected: {sha256, byteLength}` 做绑定核对。旧报告不能替另一份文件判定损坏或超限。没有 `expected` 时只检查本报告。复制和最终回读各自检查读取前后，还会跨两次读取核对文件身份、大小及时间戳。两次读取之间换入相同内容的文件，或改写后恢复原内容，只要观察到身份或时间戳变化，也会返回 `INPUT_CHANGED`。检测到文件替换、最终回读失败或检测取消时，保留已观测的事实，但不据此判定当前文件超限。报告不能保证调用方在检测结束后再次打开的路径仍指向原内容。
 - 完整报告按流编号逐一核对清单、检测行、解码帧数与区间。检查不全或证据冲突时返回 `UNRESOLVED`。已确认损坏或有明确约束不符合时返回 `BLOCK`。使用方应只接受 `ALLOW`。探测和抽样完成都不足以通过。
 - 尺寸上限应为正安全整数，须指定 `primary` 及 `geometry`。零或无效的上限无法判定该轴是否超限，另一轴独立判断。显示尺寸要求方形像素和可确认的直角变换。缺少 `displayTransformVerified` 时，使用显示尺寸前需要重新检测。时长上限使用秒的整数分数，例如 `duration: {basis: 'PRIMARY_VIDEO', numerator: '5', denominator: '2'}` 表示不超过 2.5 秒。主画面须匹配指定流和输入时间基，`CONTAINER` 只用容器时长。
 - 视频 FULL 会用 ffprobe 额外逐帧复核所选非附图画面流，长片检测耗时会增加。流中途改变宽度时，宽度记为未知，稳定的高度仍可用。像素宽高比变化或逐帧变换冲突时，显示尺寸未知。需要尺寸的调用方应将实际限制传给 `check`。视频旧报告缺少与解码帧数匹配的 `geometryFrames` 时，尺寸检查返回 `FRAME_GEOMETRY_RECHECK_REQUIRED`，请对原文件重新执行 FULL。
 - 单张图片完整检测会核对 PNG 数据块、压缩流、行过滤器和调色板索引，JPEG 标记、量化表及顺序式或渐进式扫描，以及 WebP 数据块、透明层与画布。对有损 WebP 另取 VP8 数据复核，无法确认解码结果时返回 `WEBP_VP8_UNVERIFIED`。无法排除填充字节影响像素时返回 `WEBP_PADDING_UNVERIFIED`。无法确认完整时不放行。可正常显示但未传完全部频段或精度的渐进式 JPEG 也可能需要复核。检测不能证明像素从未改变。
 - 图片完整检查会比对探测值和未经自动旋转的解码尺寸，并检查 PNG 的灰度或 RGB 透明色是否在位深范围内。EXIF 旋转只应用一次，不改编码宽高。镜像、方向冲突或方向不明时，显示尺寸保持未知。平台使用编码尺寸时仍可独立判定。
+- 封面显示尺寸还需要像素比例证据。FULL 核对探测值、解码输出和 PNG 的 pHYs 或 JPEG 的 JFIF 密度声明。比例记录冲突、重复、无效或无法确认时，显示尺寸未知，编码宽高仍可独立使用。只核对编码尺寸的平台不受此变化影响。
+- 若旧单图报告已通过完整性检查，仅在要求 `DISPLAY` 尺寸上限时需要新增的 `imageAspectChecked`。遇到 `IMAGE_ASPECT_RECHECK_REQUIRED` 请用原图重新执行 FULL。该标记表示已执行核对，显示尺寸仍可能未知。
 - FULL 还检查 MP4/MOV 系列顶层数据块和 AVI 外层长度。内嵌单帧附图独立记录解码结果。带附图的文件交付检查返回 `UNRESOLVED`，请核对轨道并单独选择封面。
 - 复用历史报告时先运行 `check`。单图检查类型和 `imageCheckVersion` 按格式匹配。PNG 沿用第 6 版，JPEG 和 WebP 需要第 7 版。WebP 还须有 `webpLosslessPayload`，有无损数据时须保留 `tools.magick`。MP4/MOV 系列和 AVI 还需匹配的 `containerIntegrity`。遇到 `IMAGE_RECHECK_REQUIRED` 或 `CONTAINER_RECHECK_REQUIRED`，请用原文件重新执行 FULL。不要手工补写版本。绑定、覆盖、完整性或用途不满足交付前提时，不再依据该报告判定尺寸、时长超限或需要的音轨缺失。
 - 只有 `SAMPLE` 接受 `sampleMs`。显式传入无效模式、空流列表或非数组流选择会抛出 `RangeError('INVALID_OPTIONS')`。取消时保留此前观测到的流证据，返回的报告均与缓存和其他订阅隔离。

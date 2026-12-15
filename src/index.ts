@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { createReadStream, createWriteStream } from 'node:fs'
+import { createReadStream, createWriteStream, type BigIntStats } from 'node:fs'
 import { lstat, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -19,7 +19,7 @@ import { containerBoundary } from './container.js'
 import type { Inspection, Options } from './model.js'
 import { run, damaged, decode, inputArgs, verifyGeometry } from './process.js'
 import { verifyImage } from './image.js'
-import { orientation } from './orientation.js'
+import { imageGeometry } from './orientation.js'
 export type * from './model.js'
 export { check, type Constraints } from './check.js'
 
@@ -27,6 +27,18 @@ const inspector = '0.1.0-alpha.1'
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0 && n <= 2147483647
 
 class InputChanged extends Error {}
+
+// A file stamp belongs to one subscriber, never to the shared content key.
+// Check both read windows and the interval spent waiting for the analysis.
+function sameFile(a: BigIntStats, b: BigIntStats) {
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.ctimeNs === b.ctimeNs &&
+    a.mtimeNs === b.mtimeNs
+  )
+}
 
 async function readBytes(path: string, signal: AbortSignal, copy?: string) {
   if (!path) throw Error('NOT_FILE')
@@ -51,17 +63,8 @@ async function readBytes(path: string, signal: AbortSignal, copy?: string) {
   // A stream can finish reading an old inode after a rename, or after an
   // already-read prefix was overwritten. Check the path around both reads.
   const after = await lstat(path, { bigint: true })
-  if (
-    !after.isFile() ||
-    after.dev !== before.dev ||
-    after.ino !== before.ino ||
-    after.size !== BigInt(size) ||
-    after.size !== before.size ||
-    after.ctimeNs !== before.ctimeNs ||
-    after.mtimeNs !== before.mtimeNs
-  )
-    throw new InputChanged()
-  return { inputSha256: digest.digest('hex'), byteLength: size, prefix }
+  if (!after.isFile() || after.size !== BigInt(size) || !sameFile(before, after)) throw new InputChanged()
+  return { identity: { inputSha256: digest.digest('hex'), byteLength: size }, prefix, stamp: after }
 }
 
 async function version(binary: string, signal: AbortSignal, timeout: number, name: string) {
@@ -107,7 +110,7 @@ async function analyze(
     report.streamInventory = data.streams.map(stream)
     const spec = imageSpec(report.format)
     const image = spec && report.streamInventory.length === 1 ? report.streamInventory[0] : undefined
-    const transform = orientation(image?.rotation ?? null)
+    const geometry = imageGeometry(image?.rotation ?? null)
     // A stream-only probe misses frame-level EXIF orientation. Do not
     // expose guessed dimensions, even on cancellation or partial reads.
     if (image) setDisplay(image, null)
@@ -150,9 +153,11 @@ async function analyze(
       image.codec === spec.codec &&
       report.checkedStreams[0]?.frames === 1
     ) {
-      const reason = await verifyImage(binary, file, image, report, signal, timeout, transform.accept)
+      const reason = await verifyImage(binary, file, image, report, signal, timeout, geometry)
       if (reason) return { ...report, reason }
-      setDisplay(image, transform.result())
+      image.pixelAspect = geometry.aspect(image.pixelAspect)
+      setDisplay(image, geometry.rotation())
+      report.imageAspectChecked = true
       report.imageIntegrity = spec.integrity
       report.imageCheckVersion = spec.version
     }
@@ -226,6 +231,7 @@ export function createInspector(maxEntries = 16) {
         imageIntegrity: imageCheckVersions,
         containers: videos,
         displayMatrix: 1,
+        imageAspect: 1,
         frameGeometry: 1,
         timeout,
       }),
@@ -247,7 +253,7 @@ export function createInspector(maxEntries = 16) {
       if (signal.aborted) return cancelled()
       dir = await mkdtemp(join(tmpdir(), 'media-inspect-'))
       const input = join(dir, 'snapshot')
-      const { prefix, ...identity } = await readBytes(path, signal, input)
+      const { prefix, identity, stamp } = await readBytes(path, signal, input)
       Object.assign(base, identity)
       if (signal.aborted) return cancelled()
       if (!identity.byteLength) return { ...base, status: 'INVALID', reason: 'EMPTY_FILE' }
@@ -309,9 +315,13 @@ export function createInspector(maxEntries = 16) {
         dir = undefined
       }
       if (signal.aborted) return cancelled()
-      const current = await readBytes(path, signal)
+      const { identity: current, stamp: finalStamp } = await readBytes(path, signal)
       if (signal.aborted) return cancelled()
-      if (current.inputSha256 !== identity.inputSha256 || current.byteLength !== identity.byteLength)
+      if (
+        !sameFile(stamp, finalStamp) ||
+        current.inputSha256 !== identity.inputSha256 ||
+        current.byteLength !== identity.byteLength
+      )
         return structuredClone({ ...report, status: 'INCOMPLETE', reason: 'INPUT_CHANGED' })
       if (maxEntries && report.status === 'COMPLETE' && isHash(report.inputSha256)) {
         cache.set(key, report)

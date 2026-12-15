@@ -1,9 +1,10 @@
 import { createReadStream } from 'node:fs'
+import { imageGeometry } from './orientation.js'
 import { progressive } from './progressive.js'
 
 type Table = Map<number, number>
 type Tables = Map<number, Table>
-const parsedMarkers = new Set([0xc0, 0xc1, 0xc2, 0xc4, 0xda, 0xdb, 0xdd, 0xe1])
+const parsedMarkers = new Set([0xc0, 0xc1, 0xc2, 0xc4, 0xda, 0xdb, 0xdd, 0xe0, 0xe1])
 
 // A standalone JPEG cannot borrow quantization tables from an earlier
 // frame. Tables can be grouped, or defined between component scans.
@@ -142,7 +143,7 @@ export async function jpeg(
   file: string,
   bytes: number,
   signal: AbortSignal,
-  exif: (data: Buffer | null) => void = () => {}
+  geometry = imageGeometry(null)
 ) {
   const tables: Tables = new Map()
   const defined = new Set<number>()
@@ -166,7 +167,14 @@ export async function jpeg(
       if (remaining) {
         if (segment) segment[segment.length - remaining] = byte
         if (--remaining || !segment) continue
-        if (marker === 0xe1 && segment.toString('latin1', 0, 6) === 'Exif\0\0') exif(segment)
+        if (marker === 0xe0 && segment.toString('latin1', 0, 5) === 'JFIF\0') {
+          geometry.density(
+            !sawScan && segment.length >= 14 && segment[7]! <= 2
+              ? [segment.readUInt16BE(8), segment.readUInt16BE(10)]
+              : null
+          )
+        }
+        if (marker === 0xe1 && segment.toString('latin1', 0, 6) === 'Exif\0\0') geometry.exif(segment)
         if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
           if (frame || sawScan || progression) return false
           if (segment.length !== 6 + 3 * segment[5]!) return false
@@ -244,7 +252,7 @@ export async function jpeg(
           remaining = length + byte - 2
           if (remaining < 0 || position + remaining > bytes) return false
           segment = parsedMarkers.has(marker) ? Buffer.alloc(remaining) : undefined
-          if (segment && !remaining) return false
+          if (segment && !remaining && marker !== 0xe0) return false
           state = 'body'
           break
       }

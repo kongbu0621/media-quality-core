@@ -35,14 +35,33 @@ function readOrientation(raw: Buffer | null) {
   }
 }
 
-export function orientation(streamAngle: number | null) {
+// ffprobe may reduce 72:72 to 1:1 while framecrc keeps 72/72.
+// Densities can be 32-bit values, so compare without floating-point rounding.
+export function agreesWithAspect(probed: string | null, pair: [number, number] | null | undefined) {
+  const ratio = /^([1-9]\d{0,9}):([1-9]\d{0,9})$/.exec(probed ?? '')
+  if (!pair || !pair[0] || !pair[1] || !ratio) return false
+  return BigInt(pair[0]) * BigInt(ratio[2]!) === BigInt(pair[1]) * BigInt(ratio[1]!)
+}
+
+export type ImageGeometry = ReturnType<typeof imageGeometry>
+
+export function imageGeometry(streamAngle: number | null) {
+  let density: [number, number] | null | undefined
   let angle: number | null | undefined
   return {
-    accept(raw: Buffer | null) {
+    exif(raw: Buffer | null) {
       const rotation = readOrientation(raw)
       if (rotation !== undefined) angle = angle === undefined ? rotation : null
     },
-    result() {
+    // Multiple density records are ambiguous even if the decoder picks
+    // just one. Missing optional metadata does not invent an aspect.
+    density(value: [number, number] | null) {
+      density = density === undefined ? value : null
+    },
+    aspect(probed: string | null) {
+      return density === undefined || agreesWithAspect(probed, density) ? probed : null
+    },
+    rotation() {
       if (angle === undefined) return streamAngle
       return streamAngle === 0 || streamAngle === angle ? angle : null
     },

@@ -1581,3 +1581,132 @@ test('VP8L must decode independently of its RIFF padding', async () => {
   assert.notEqual(check(short, coverOptions).state, 'ALLOW')
   assert.equal(pool.stats().cached, 2)
 })
+
+test('PNG and JPEG display limits cannot use the last of two conflicting densities', async () => {
+  const display = { ...coverOptions, geometry: 'DISPLAY' }
+  const encoded = { ...coverOptions, geometry: 'ENCODED' }
+  const data = pngChunk('IDAT', deflateSync(Buffer.alloc(8 * (1 + 8 * 3))))
+  const phys = (x, y, unit = 0) => {
+    const raw = Buffer.alloc(9)
+    raw.writeUInt32BE(x)
+    raw.writeUInt32BE(y, 4)
+    raw[8] = unit
+    return pngChunk('pHYs', raw)
+  }
+  const original = still('density.jpg', 'mjpeg')
+  const jfif = (x, y, unit = 0) => {
+    const app = Buffer.from('ffe000104a46494600010200000100010000', 'hex')
+    app[11] = unit
+    app.writeUInt16BE(x, 12)
+    app.writeUInt16BE(y, 14)
+    return app
+  }
+  // Replace the generator's optional first JFIF segment.
+  const offset = original.toString('latin1', 6, 11) === 'JFIF\0' ? 4 + original.readUInt16BE(4) : 2
+  const jpg = (...chunks) => Buffer.concat([original.subarray(0, 2), ...chunks, original.subarray(offset)])
+  for (const [makeImage, density, width] of [
+    [(...chunks) => png(...chunks, data), phys, 8],
+    [jpg, jfif, 160],
+  ]) {
+    for (const chunks of [
+      [density(1, 2), density(1, 1)],
+      [density(1, 1), density(1, 2)],
+      [density(2, 2, 5)],
+    ]) {
+      const r = await inspectBytes('conflicting-density', makeImage(...chunks))
+      assert.equal(r.status, 'COMPLETE', r.reason)
+      assert.equal(r.streamInventory[0].pixelAspect, null)
+      assert.equal(r.streamInventory[0].displayWidth, null)
+      for (const maxWidth of [width - 1, width]) {
+        assert.equal(check(r, { ...display, maxWidth }).state, 'UNRESOLVED')
+        assert.equal(check(r, { ...encoded, maxWidth }).state, maxWidth < width ? 'BLOCK' : 'ALLOW')
+      }
+    }
+    const square = await inspectBytes('square', makeImage(density(72, 72, 1)))
+    assert.equal(check(square, { ...display, maxWidth: width }).state, 'ALLOW')
+    const wide = await inspectBytes('wide', makeImage(density(1, 2)))
+    assert.ok(wide.streamInventory[0].pixelAspect)
+    assert.equal(check(wide, { ...display, maxWidth: width }).state, 'UNRESOLVED')
+    assert.equal(check(wide, { ...encoded, maxWidth: width }).state, 'ALLOW')
+  }
+})
+
+test('a cover needs consistent decoder and probe aspect for display only', async () => {
+  const name = 'decoder-aspect.jpg'
+  still(name, 'mjpeg')
+  let sar
+  await withStage(
+    (binary, args) => binary === 'ffmpeg' && args.includes('framecrc'),
+    () =>
+      "require('node:fs').writeSync(3,'progress=end\\n'); console.log(" +
+      JSON.stringify('#tb 0: 1/25\n#dimensions 0: 160x120\n' + sar + '\n0, 0, 0, 1, 28800, 0x00000000') +
+      ')',
+    async () => {
+      for (sar of ['#sar 0: 2/1', '#sar 0: 1/1\n#sar 0: 1/1', '', '#sar 0: 1/1']) {
+        const r = await inspect(file(name))
+        const match = sar === '#sar 0: 1/1'
+        assert.equal(check(r, { ...coverOptions, geometry: 'ENCODED', maxWidth: 160 }).state, 'ALLOW')
+        const d = check(r, { ...coverOptions, geometry: 'DISPLAY', maxWidth: 159 })
+        assert.equal(d.state, match ? 'BLOCK' : 'UNRESOLVED')
+      }
+    }
+  )
+})
+
+test('old cover aspect evidence only needs renewal for display limits', async () => {
+  for (const [ext, codec] of [['png', 'png'], ['jpg', 'mjpeg']]) {
+    const saved = JSON.parse(JSON.stringify(await inspectBytes('saved-density', still('aspect.' + ext, codec))))
+    const limit = { ...coverOptions, geometry: 'DISPLAY', maxWidth: 160 }
+    assert.equal(check(saved, limit).state, 'ALLOW')
+    delete saved.imageAspectChecked
+    assert.equal(check(saved, coverOptions).state, 'ALLOW')
+    assert.equal(check(saved, { ...limit, geometry: 'ENCODED' }).state, 'ALLOW')
+    for (const maxWidth of [159, 160]) {
+      const d = check(saved, { ...limit, maxWidth })
+      assert.equal(d.state, 'UNRESOLVED')
+      assert.equal(d.issues[0].code, 'IMAGE_ASPECT_RECHECK_REQUIRED')
+    }
+  }
+})
+
+test('same-byte replacement or restore between reads invalidates just that request, even on cache hits', async () => {
+  const path = file('reselected.jpg')
+  const next = file('replacement-same.jpg')
+  const data = still('density-source.jpg', 'mjpeg')
+  const real = childProcess.spawn
+  for (const warm of [false, true])
+    for (const rename of [true, false]) {
+      const pool = createInspector()
+      writeFileSync(path, data)
+      writeFileSync(next, data)
+      if (warm) await pool.inspect(path)
+      let edited = false
+      childProcess.spawn = (binary, args, opts) => {
+        if (!edited && args.includes('-version')) {
+          edited = true
+          if (rename) fs.renameSync(next, path)
+          else {
+            writeFileSync(path, Buffer.alloc(data.length))
+            writeFileSync(path, data)
+            fs.utimesSync(path, 1, 1)
+          }
+        }
+        return real(binary, args, opts)
+      }
+      syncBuiltinESMExports()
+      try {
+        const r = await pool.inspect(path)
+        assert.ok(edited)
+        assert.equal(r.status, 'INCOMPLETE')
+        assert.equal(r.reason, 'INPUT_CHANGED')
+        assert.equal(check(r, { ...coverOptions, geometry: 'ENCODED', maxWidth: 1 }).state, 'UNRESOLVED')
+        assert.equal(pool.stats().cached, warm ? 1 : 0)
+        assert.equal(pool.stats().runs, 1)
+      } finally {
+        childProcess.spawn = real
+        syncBuiltinESMExports()
+      }
+      assert.equal(check(await pool.inspect(path), coverOptions).state, 'ALLOW')
+      assert.equal(pool.stats().runs, warm ? 1 : 2)
+    }
+})

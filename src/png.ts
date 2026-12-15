@@ -1,6 +1,7 @@
 import type { FileHandle } from 'node:fs/promises'
 import { pipeline } from 'node:stream/promises'
 import { crc32, createInflate } from 'node:zlib'
+import type { ImageGeometry } from './orientation.js'
 import type { Stream } from './model.js'
 
 // Start coordinates and strides in the seven Adam7 passes.
@@ -94,7 +95,7 @@ export async function png(
   row: Stream,
   bytes: number,
   signal: AbortSignal,
-  exif: (data: Buffer | null) => void
+  geometry: ImageGeometry
 ) {
   let pixels: ReturnType<typeof raster> | undefined
   let compressed = 0,
@@ -169,8 +170,13 @@ export async function png(
         transparent = true
       } else if (name === 'IEND') {
         if (length || !compressed || end + 4 !== bytes) return
+      } else if (name === 'pHYs') {
+        const physical = !started && length === 9 ? await read(pos + 8, 9) : null
+        geometry.density(
+          physical && physical[8]! <= 1 ? [physical.readUInt32BE(0), physical.readUInt32BE(4)] : null
+        )
       } else if (name === 'eXIf') {
-        exif(length <= 65536 ? await read(pos + 8, length) : null)
+        geometry.exif(length <= 65536 ? await read(pos + 8, length) : null)
       } else if (['acTL', 'fcTL', 'fdAT'].includes(name) || /^[A-Z]/.test(name)) return
       let crc = crc32(header.subarray(4))
       for (let p = pos + 8; p < end; ) {

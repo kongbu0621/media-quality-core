@@ -133,6 +133,7 @@ export function check(r: Inspection, c: Constraints = {}) {
       c.role === 'COVER' ||
       r.imageIntegrity !== undefined ||
       r.imageCheckVersion !== undefined ||
+      r.imageAspectChecked !== undefined ||
       !container ||
       !video.length
     )
@@ -170,6 +171,10 @@ export function check(r: Inspection, c: Constraints = {}) {
       if (limit === undefined) continue
       if (needsRecheck) {
         issue(key, 'FRAME_GEOMETRY_RECHECK_REQUIRED')
+        continue
+      }
+      if (primary && c.geometry === 'DISPLAY' && imageSpec(r.format) && r.imageAspectChecked !== true) {
+        issue(key, 'IMAGE_ASPECT_RECHECK_REQUIRED')
         continue
       }
       const n = dimension(primary, key === 'Width', c.geometry)

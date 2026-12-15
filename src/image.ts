@@ -1,3 +1,4 @@
+import type { ImageGeometry } from './orientation.js'
 import { png } from './png.js'
 import { jpeg } from './jpeg.js'
 import { constants, copyFile, open, type FileHandle } from 'node:fs/promises'
@@ -185,14 +186,14 @@ async function imageBoundary(
   row: Stream,
   bytes: number,
   signal: AbortSignal,
-  exif: (data: Buffer | null) => void
+  geometry: ImageGeometry
 ) {
   if (bytes < 12) return false
-  if (row.codec === 'mjpeg') return jpeg(file, bytes, signal, exif)
+  if (row.codec === 'mjpeg') return jpeg(file, bytes, signal, geometry)
   const input = await open(file, 'r')
   try {
-    if (row.codec === 'webp') return await webp(input, row, bytes, signal, exif)
-    return row.codec === 'png' && (await png(input, row, bytes, signal, exif))
+    if (row.codec === 'webp') return await webp(input, row, bytes, signal, geometry.exif)
+    return row.codec === 'png' && (await png(input, row, bytes, signal, geometry))
   } finally {
     await input.close()
   }
@@ -205,9 +206,9 @@ export async function verifyImage(
   report: Inspection,
   signal: AbortSignal,
   timeout: number,
-  exif: (data: Buffer | null) => void
+  geometry: ImageGeometry
 ) {
-  const boundary = await imageBoundary(file, row, report.byteLength!, signal, exif)
+  const boundary = await imageBoundary(file, row, report.byteLength!, signal, geometry)
   if (!boundary) return 'IMAGE_BOUNDARY'
   if (typeof boundary !== 'object') return null
   const { vp8, lossless } = boundary
