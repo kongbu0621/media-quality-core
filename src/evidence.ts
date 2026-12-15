@@ -28,6 +28,14 @@ function decoded(stream: Stream, row: Coverage) {
   )
     return false
   const count = stream.declaredFrames
+  if (stream.aviTimingSlots !== undefined)
+    return (
+      stream.kind === 'video' &&
+      typeof stream.aviTimingSlots === 'string' &&
+      /^\d{1,30}$/.test(stream.aviTimingSlots) &&
+      BigInt(stream.aviTimingSlots) > BigInt(row.frames) &&
+      count === String(row.frames)
+    )
   // nb_frames for audio may count packets, not decoded frames.
   return (
     count === null ||

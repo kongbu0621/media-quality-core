@@ -36,6 +36,8 @@ export interface Stream {
   startPts: string | null
   streamDuration: Time | null
   declaredFrames: string | null
+  /** Original AVI nb_frames when its index includes empty timing slots. */
+  aviTimingSlots?: string
 }
 export interface Coverage {
   index: number
@@ -68,6 +70,8 @@ export interface Inspection {
   imageIntegrity?: 'PNG_CRC_IEND' | 'JPEG_SCAN' | 'WEBP_CHUNKS' | 'JPEG_EOI' | 'WEBP_RIFF_SIZE'
   /** The policy applied to the bytes, independent of the wire schema. */
   imageCheckVersion?: number
+  /** Present on FULL inspections of containers with explicit outer lengths. */
+  containerIntegrity?: 'ISO_BOXES' | 'AVI_RIFF'
   /** No loudness analysis is performed. */
   audioSignal: 'UNKNOWN'
 }
@@ -75,23 +79,26 @@ export const hash = (value: unknown) => createHash('sha256').update(JSON.stringi
 export const isHash = (s: unknown): s is string => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s)
 
 // One revision for both the cache key and portable report checks.
-export const imageCheckVersion = 4
+export const imageCheckVersion = 5
 const images = new Map<string, { codec: string; integrity: NonNullable<Inspection['imageIntegrity']> }>([
   ['png_pipe', { codec: 'png', integrity: 'PNG_CRC_IEND' }],
   ['jpeg_pipe', { codec: 'mjpeg', integrity: 'JPEG_SCAN' }],
   ['webp_pipe', { codec: 'webp', integrity: 'WEBP_CHUNKS' }],
 ])
-const videos = [['mov', 'mp4', 'm4a', '3gp', '3g2', 'mj2'], ['matroska', 'webm'], ['avi'], ['mpegts']]
+export const videos = [
+  { aliases: ['mov', 'mp4', 'm4a', '3gp', '3g2', 'mj2'], integrity: 'ISO_BOXES' as const },
+  { aliases: ['matroska', 'webm'], integrity: undefined },
+  { aliases: ['avi'], integrity: 'AVI_RIFF' as const },
+  { aliases: ['mpegts'], integrity: undefined },
+]
 // Keep tool input formats and the report validator in sync.
-export const inputFormats = [...videos.flat(), ...images.keys()].join(',')
+export const inputFormats = [...videos.flatMap((v) => v.aliases), ...images.keys()].join(',')
 export const imageSpec = (format: string | null) => (format === null ? null : (images.get(format) ?? null))
-export function videoFormat(format: string | null) {
-  if (typeof format !== 'string') return false
+export function videoSpec(format: string | null) {
+  if (typeof format !== 'string') return undefined
   const aliases = format.split(',')
-  return (
-    new Set(aliases).size === aliases.length &&
-    videos.some((group) => aliases.every((v) => group.includes(v)))
-  )
+  if (new Set(aliases).size !== aliases.length) return undefined
+  return videos.find((group) => aliases.every((v) => group.aliases.includes(v)))
 }
 
 export const streamClock = (base: unknown) =>

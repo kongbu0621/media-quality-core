@@ -1,4 +1,4 @@
-import { imageSpec, imageCheckVersion, isHash, videoFormat } from './model.js'
+import { imageSpec, imageCheckVersion, isHash, videoSpec } from './model.js'
 import type { Inspection } from './model.js'
 import { coverage, dimension, fraction, index, positive, record, seconds, text } from './evidence.js'
 
@@ -97,7 +97,11 @@ export function check(r: Inspection, c: Constraints = {}) {
   if (usable) {
     const video = streams.filter((s) => s?.kind === 'video' && s.attached === false)
     const spec = imageSpec(r.format)
+    const container = videoSpec(r.format)
+    if (container?.integrity !== 'AVI_RIFF' && streams.some((s) => s?.aviTimingSlots !== undefined))
+      issue('streamInventory', 'CONFLICTING_REPORT')
     if (spec) {
+      if (r.containerIntegrity !== undefined) issue('format', 'UNEXPECTED_MEDIA')
       const image = video[0]
       if (
         streams.length !== 1 ||
@@ -120,10 +124,15 @@ export function check(r: Inspection, c: Constraints = {}) {
       c.role === 'COVER' ||
       r.imageIntegrity !== undefined ||
       r.imageCheckVersion !== undefined ||
-      !videoFormat(r.format) ||
+      !container ||
       !video.length
     )
       issue('format', 'UNEXPECTED_MEDIA')
+    else {
+      if (streams.some((s) => s?.attached === true)) issue('streamInventory', 'ATTACHED_PICTURE')
+      if (r.status === 'COMPLETE' && r.mode === 'FULL' && r.containerIntegrity !== container.integrity)
+        issue('containerIntegrity', 'CONTAINER_RECHECK_REQUIRED')
+    }
   }
 
   // Apply delivery limits only to a fully covered, current report. Once

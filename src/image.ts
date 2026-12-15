@@ -1,6 +1,7 @@
 import { png } from './png.js'
 import { jpeg } from './jpeg.js'
-import { open, type FileHandle } from 'node:fs/promises'
+import { constants, copyFile, open, type FileHandle } from 'node:fs/promises'
+import { inputArgs, run } from './process.js'
 import type { Stream } from './model.js'
 
 // A decoder can stop after the first VP8 bitstream. Walk the RIFF chunk
@@ -26,7 +27,10 @@ async function webp(
     return false
   let image = false,
     alpha = false,
-    flags = 0
+    flags = 0,
+    metadata = 0
+  let vp8: { start: number; end: number } | undefined
+  let padded: { start: number; end: number } | undefined
   for (let pos = 12; pos < bytes; ) {
     if (!(await read(pos, 8))) return false
     const type = buf.toString('latin1', 0, 4)
@@ -49,8 +53,13 @@ async function webp(
       if (!(await read(start, 1))) return false
       const compression = buf[0]! & 3
       if (compression > 1 || (compression === 0 && length !== 1 + row.width! * row.height!)) return false
+      if (compression === 1 && length % 2) padded = { start, end }
       alpha = true
+    } else if (type === 'ICCP' || type === 'XMP ') {
+      if (!length || (type === 'ICCP' && image)) return false
+      metadata |= type === 'ICCP' ? 32 : 4
     } else if (type === 'EXIF') {
+      metadata |= 8
       if (length > 65536) exif(null)
       else {
         const data = Buffer.alloc(length)
@@ -60,12 +69,83 @@ async function webp(
     } else if (type === 'VP8 ' || type === 'VP8L') {
       if (type === 'VP8 ' ? alpha !== Boolean(flags & 16) : alpha) return false
       if (image || length < (type === 'VP8 ' ? 10 : 5)) return false
+      if (type === 'VP8 ') vp8 = { start, end }
+      else if (length % 2) padded = { start, end }
       image = true
     }
     if (length % 2 && (!(await read(end, 1)) || buf[0] !== 0)) return false
     pos = end + (length % 2)
   }
-  return image
+  const declaredMetadata = flags & (32 | 8 | 4) // ICC profile, EXIF, XMP
+  if (!image || (declaredMetadata & ~metadata) !== 0) return false
+  return { vp8, padded }
+}
+
+// Some decoders read the RIFF alignment byte as part of the lossless
+// stream. In a separate scratch copy, make that byte explicit and invert
+// it. A complete stream must yield the same pixels in both decodes.
+export async function verifyPadding(
+  binary: string,
+  file: string,
+  span: { start: number; end: number },
+  signal: AbortSignal,
+  timeout: number
+) {
+  const other = file + '.padding'
+  const { start, end } = span
+  signal.throwIfAborted()
+  await copyFile(file, other, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE)
+  const copy = await open(other, 'r+')
+  try {
+    signal.throwIfAborted()
+    const length = Buffer.alloc(4)
+    length.writeUInt32LE(end - start + 1)
+    if (
+      (await copy.write(length, 0, 4, start - 4)).bytesWritten !== 4 ||
+      (await copy.write(Buffer.from([255]), 0, 1, end)).bytesWritten !== 1
+    )
+      return 'READ_FAILED'
+  } finally {
+    await copy.close()
+  }
+  const result = await run(
+    binary,
+    [
+      '-nostdin',
+      '-v',
+      'error',
+      '-xerror',
+      ...inputArgs(file),
+      ...inputArgs(other),
+      '-map',
+      '0:v:0',
+      '-map',
+      '1:v:0',
+      '-threads:v',
+      '1',
+      '-f',
+      'framehash',
+      'pipe:1',
+    ],
+    signal,
+    timeout
+  )
+  if (result.failure) return result.failure
+  const frames = result.out
+    .split(/\r?\n/)
+    .filter((s) => s && !s.startsWith('#'))
+    .map((s) => s.split(',').map((c) => c.trim()))
+  const hash = frames[0]?.[5]
+  if (
+    result.code !== 0 ||
+    result.error.trim() ||
+    frames.length !== 2 ||
+    !hash ||
+    !/^[0-9a-f]{64}$/.test(hash) ||
+    !['0', '1'].every((i) => frames.some((cols) => cols[0] === i && cols[5] === hash))
+  )
+    return 'WEBP_PADDING_UNVERIFIED'
+  return null
 }
 
 // Always inspect the same isolated bytes as FFmpeg.

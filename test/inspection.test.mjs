@@ -1,3 +1,5 @@
+import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { crc32, deflateSync } from 'node:zlib'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
@@ -902,4 +904,320 @@ test('a final refinement scan still needs all its bits before the JPEG EOI', asy
   const r = await inspectBytes('lost-refinement-byte', short)
   assert.notEqual(r.status, 'COMPLETE')
   assert.notEqual(check(r, coverOptions).state, 'ALLOW')
+})
+
+test('same-length replacement during a read invalidates the snapshot and cache hits', async () => {
+  const path = file('changing.jpg'),
+    replacement = file('replacement.jpg')
+  const original = still('unchanged.jpg', 'mjpeg')
+  const changed = Buffer.alloc(original.length, 0)
+  const real = fs.createReadStream
+  // Change the path only once the reader already has all its old bytes.
+  for (const warm of [false, true])
+    for (const pass of [1, 2])
+      for (const rename of [true, false]) {
+        const pool = createInspector()
+        writeFileSync(path, original)
+        writeFileSync(replacement, changed)
+        if (warm) await pool.inspect(path)
+        let reads = 0,
+          edited = false
+        fs.createReadStream = (p, ...args) => {
+          const stream = real(p, ...args)
+          if (p === path && ++reads === pass)
+            stream.once('end', () => {
+              if (rename) fs.renameSync(replacement, path)
+              else {
+                writeFileSync(path, changed)
+                fs.utimesSync(path, 1, 1)
+              }
+              edited = true
+            })
+          return stream
+        }
+        syncBuiltinESMExports()
+        try {
+          const r = await pool.inspect(path)
+          assert.ok(edited)
+          assert.equal(r.reason, 'INPUT_CHANGED')
+          assert.equal(check(r, coverOptions).state, 'UNRESOLVED')
+          assert.equal(pool.stats().cached, warm ? 1 : 0)
+        } finally {
+          fs.createReadStream = real
+          syncBuiltinESMExports()
+        }
+      }
+})
+
+function rasterPNG({ w = 8, h = 1, depth = 8, type = 3, interlace = 0, chunks = [], data }) {
+  const header = Buffer.alloc(13)
+  header.writeUInt32BE(w)
+  header.writeUInt32BE(h, 4)
+  header[8] = depth
+  header[9] = type
+  header[12] = interlace
+  return Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    pngChunk('IHDR', header),
+    ...chunks,
+    pngChunk('IDAT', deflateSync(Buffer.from(data))),
+    pngChunk('IEND', Buffer.alloc(0)),
+  ])
+}
+test('PNG valid checksums cannot hide invalid filter bytes, depths or palette structure', async () => {
+  const palette = pngChunk('PLTE', Buffer.alloc(6)),
+    trns = pngChunk('tRNS', Buffer.from([0, 255]))
+  const data = Buffer.alloc(9)
+  const bad = [
+    { type: 2, depth: 2, data: Buffer.alloc(7) },
+    { type: 2, data: Buffer.alloc(25, 5) },
+    { type: 0, chunks: [palette], data },
+    { depth: 1, chunks: [pngChunk('PLTE', Buffer.alloc(9))], data: [0, 1] },
+    { chunks: [palette, trns, trns], data },
+    { chunks: [palette, pngChunk('tRNS', Buffer.alloc(3))], data },
+  ]
+  for (const [i, config] of bad.entries()) {
+    const r = await inspectBytes('raster-' + i, rasterPNG(config))
+    assert.notEqual(check(r, coverOptions).state, 'ALLOW', String(i))
+  }
+})
+test('indexed PNG checks reconstructed pixels, not filters or packed padding bits', async () => {
+  const chunks = [pngChunk('PLTE', Buffer.alloc(6))]
+  const config = { w: 3, h: 2, chunks }
+  // Sub reconstructs 1,0,1. Up and Paeth can carry values from the row above.
+  for (const data of [
+    [1, 1, 255, 1, 2, 0, 0, 0],
+    [0, 1, 0, 1, 4, 0, 0, 0],
+  ]) {
+    const r = await inspectBytes('filtered', rasterPNG({ ...config, data }))
+    assert.equal(check(r, coverOptions).state, 'ALLOW')
+  }
+  const packed = { w: 3, depth: 2, chunks }
+  assert.equal(
+    check(await inspectBytes('padding', rasterPNG({ ...packed, data: [0, 0b00010011] }))).state,
+    'ALLOW'
+  )
+  for (const input of [
+    { ...config, data: [0, 1, 0, 1, 2, 1, 0, 0] }, // Up yields an out-of-range index 2.
+    { ...config, data: [1, 1, 1, 0, 0, 0, 0, 0] },
+    { ...packed, data: [0, 0b00011000] },
+  ])
+    assert.notEqual(check(await inspectBytes('index', rasterPNG(input))).state, 'ALLOW')
+})
+
+test('a standalone JPEG needs the quantization tables referenced by its scans', async () => {
+  const original = still('with-dqt.jpg', 'mjpeg')
+  const i = original.indexOf(Buffer.from([255, 219]))
+  assert.ok(i > 0)
+  const end = i + 2 + original.readUInt16BE(i + 2)
+  const wrong = Buffer.from(original)
+  wrong[i + 4] = 3
+  const zero = Buffer.from(original)
+  zero[i + 5] = 0
+  for (const b of [Buffer.concat([original.subarray(0, i), original.subarray(end)]), wrong, zero]) {
+    const r = await inspectBytes('tables', b)
+    assert.notEqual(r.status, 'COMPLETE')
+    assert.notEqual(check(r, coverOptions).state, 'ALLOW')
+  }
+})
+test('a recounted WebP RIFF cannot hide a short lossy VP8 partition', async () => {
+  const original = still('full-vp8.webp', 'libwebp', 'testsrc2=s=320x240')
+  assert.equal(original.toString('ascii', 12, 16), 'VP8 ')
+  const pool = createInspector()
+  for (const length of [8, 16, 32]) {
+    const cut = Buffer.from(original.subarray(0, -length))
+    cut.writeUInt32LE(cut.length - 8, 4)
+    cut.writeUInt32LE(original.readUInt32LE(16) - length, 16)
+    const r = await inspectBytes('vp8-short', cut, pool)
+    assert.notEqual(check(r, coverOptions).state, 'ALLOW')
+    assert.equal(r.imageCheckVersion, undefined)
+  }
+  assert.equal(pool.stats().cached, 0)
+  const current = await inspectBytes('vp8-good', original, pool)
+  assert.equal(check(current, coverOptions).state, 'ALLOW')
+  assert.equal(check({ ...current, imageCheckVersion: 4 }, coverOptions).state, 'UNRESOLVED')
+})
+test('WebP declared metadata must be present and outside the VP8 payload', async () => {
+  const original = still('metadata-vp8.webp', 'libwebp', 'color=c=red@0.5:s=160x120,format=rgba')
+  const tagged = Buffer.from(original)
+  tagged[20] |= 8
+  const good = Buffer.concat([
+    tagged,
+    Buffer.from('455849461a00000049492a0008000000010012010300010000000600000000000000', 'hex'),
+  ])
+  good.writeUInt32LE(good.length - 8, 4)
+  const report = await inspectBytes('vp8-tagged', good)
+  assert.equal(check(report, coverOptions).state, 'ALLOW')
+  assert.equal(report.streamInventory[0].rotation, 270)
+  for (const mask of [4, 8, 32]) {
+    const b = Buffer.from(original)
+    b[20] |= mask
+    assert.notEqual(check(await inspectBytes('missing-tag', b), coverOptions).state, 'ALLOW')
+  }
+})
+
+test('a one-frame MP4 attachment is neither short playback nor an independent cover', async () => {
+  for (const [ext, codec] of [
+    ['jpg', 'mjpeg'],
+    ['png', 'png'],
+  ]) {
+    const art = 'embedded.' + ext
+    still(art, codec)
+    const src = make(
+      'with-' + ext + '.mp4',
+      '-i',
+      ok,
+      '-i',
+      file(art),
+      '-map',
+      '0',
+      '-map',
+      '1',
+      '-c',
+      'copy',
+      '-disposition:v:1',
+      'attached_pic'
+    )
+    const r = await inspect(src)
+    const image = r.streamInventory.find((s) => s.attached)
+    assert.ok(image)
+    assert.equal(r.status, 'COMPLETE')
+    const row = r.checkedStreams.find((c) => c.index === image.index)
+    assert.equal(row.frames, 1)
+    assert.equal(row.reason, 'EOF')
+    assert.equal(check(r, coverOptions).state, 'UNRESOLVED')
+    const decision = check(r, { role: 'VIDEO', primary: 0 })
+    assert.equal(decision.state, 'UNRESOLVED')
+    assert.ok(decision.issues.some((x) => x.code === 'ATTACHED_PICTURE'))
+  }
+})
+
+test('outer container length must cover the tail even after every frame decoded', async () => {
+  for (const ext of ['mp4', 'mov', 'avi']) {
+    const src = make('tail.' + ext, '-i', ok, '-an', '-c:v', 'copy')
+    const r = await inspect(src)
+    assert.equal(check(r).state, 'ALLOW')
+    const short = readFileSync(src).subarray(0, -8)
+    const cut = await inspectBytes('cut-' + ext, short)
+    assert.notEqual(cut.status, 'COMPLETE', ext)
+    assert.notEqual(check(cut).state, 'ALLOW')
+    const saved = structuredClone(r)
+    delete saved.containerIntegrity
+    const d = check(saved, { primary: 0, maxWidth: 1, geometry: 'ENCODED' })
+    assert.equal(d.state, 'UNRESOLVED')
+    assert.ok(d.issues.some((i) => i.code === 'CONTAINER_RECHECK_REQUIRED'))
+  }
+})
+test('ISO terminal and extended boxes follow their declared bounds', async () => {
+  for (const [hex, valid] of [
+    ['000000006672656500000000', true],
+    ['00000001667265650000000000000010', true],
+    ['00000001667265650000000000000011', false],
+    ['0000000166726565', false],
+    ['0000000166726565ffffffffffffffff', false],
+    ['0000000766726565', false],
+  ]) {
+    const report = await inspectBytes('box', Buffer.concat([bytes, Buffer.from(hex, 'hex')]))
+    assert.equal(check(report).state === 'ALLOW', valid, hex)
+  }
+})
+
+test('AVI timing slots are independent from decoded video frames and audio packets', async () => {
+  const path = make('with-slots.avi', '-i', ok, '-c', 'copy')
+  const r = await inspect(path)
+  const v = r.streamInventory[0]
+  assert.equal(check(r, { role: 'VIDEO', primary: 0, requireAudio: true }).state, 'ALLOW')
+  assert.equal(v.declaredFrames, '50')
+  assert.equal(r.checkedStreams[0].frames, 50)
+  assert.equal(r.streamInventory[1].aviTimingSlots, undefined)
+  const declared = execFileSync(
+    'ffprobe',
+    ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=nb_frames', '-of', 'csv=p=0', path],
+    { encoding: 'utf8' }
+  ).trim()
+  assert.equal(v.aviTimingSlots ?? v.declaredFrames, declared)
+  const saved = structuredClone(r)
+  saved.streamInventory[0].aviTimingSlots = '50'
+  assert.equal(check(saved).state, 'UNRESOLVED')
+  if (v.aviTimingSlots) {
+    const b = readFileSync(path)
+    const idx = b.lastIndexOf('idx1')
+    assert.ok(idx > 0)
+    // A discontinuous index cannot justify lowering the required count.
+    b.writeUInt32LE(100, idx + 8 + 8)
+    const invalid = await inspectBytes('uncertain-index', b)
+    assert.notEqual(check(invalid).state, 'ALLOW')
+  }
+})
+
+test(
+  'VP8 verification is required, cancellable, and never cached on failure',
+  { skip: process.platform === 'win32' },
+  async () => {
+    const fileName = 'vp8-review.webp'
+    still(fileName, 'libwebp')
+    const ffmpeg = file('check-vp8')
+    const marker = file('checking-vp8')
+    const hold = file('hold-vp8')
+    writeFileSync(
+      ffmpeg,
+      `#!/usr/bin/env node
+const fs = require('node:fs')
+const args=process.argv.slice(2)
+if(args.includes('libvpx')){
+  fs.writeFileSync(${JSON.stringify(marker)},'checking')
+  if(fs.existsSync(${JSON.stringify(hold)}))setInterval(()=>{},1000)
+  else { console.error('Unknown decoder libvpx'); process.exitCode=1 }
+} else {
+  process.exitCode=require('node:child_process').spawnSync('ffmpeg',args,{stdio:['ignore',1,2,3]}).status??1
+}
+`,
+      { mode: 0o700 }
+    )
+    const pool = createInspector()
+    const unavailable = await pool.inspect(file(fileName), { ffmpeg })
+    assert.equal(unavailable.status, 'INCOMPLETE')
+    assert.equal(unavailable.reason, 'WEBP_VP8_UNVERIFIED')
+    assert.equal(unavailable.imageIntegrity, undefined)
+    assert.equal(pool.stats().cached, 0)
+    rmSync(marker)
+    writeFileSync(hold, '')
+    const controller = new AbortController()
+    const pending = pool.inspect(file(fileName), { ffmpeg, timeoutMs: 8000 }, controller.signal)
+    for (let i = 0; i < 800 && !existsSync(marker); i++) await wait(5)
+    controller.abort()
+    const r = await pending
+    assert.ok(existsSync(marker))
+    assert.equal(r.status, 'CANCELLED')
+    assert.equal(r.checkedStreams[0].frames, 1)
+    assert.equal(r.imageIntegrity, undefined)
+    assert.deepEqual(pool.stats(), { runs: 2, active: 0, subscribers: 0, cached: 0 })
+    assert.equal(check(await pool.inspect(file(fileName)), coverOptions).state, 'ALLOW')
+  }
+)
+
+test('VP8L must decode independently of its RIFF padding', async () => {
+  // Generated 25x24 and 91x75 gradients. The first stream ends at an odd
+  // byte. The second needs its final byte to reconstruct the last pixels.
+  const padded = Buffer.from(
+    'UklGRkoAAABXRUJQVlA4TD0AAAAvGMAFALmM6H/sIqL/IVHaNhLz7H7/qXuBR58JCVJoRyFB8v+vZENp2wZMiybqF9I0EyRAqSRwQ83+Uh8RAA==',
+    'base64'
+  )
+  const full = Buffer.from(
+    'UklGRoQAAABXRUJQVlA4THgAAAAvWoASALmM6H/sIqL/AbaNJCnq0C9ynj3rYcEhmKQptv9fLkKRI0kJzhp9wp7QgAfnvien8Y9u+hNEPObrQL4Wf7XJV28wYRT7OlCOiAkACU8ivNgJCaFNFkVoAIXVsBlo5VfiytlgfB0ojGJffztEUTzm60D5IQY=',
+    'base64'
+  )
+  const pool = createInspector()
+  for (const source of [padded, full]) {
+    const r = await inspectBytes('lossless', source, pool)
+    assert.equal(check(r, coverOptions).state, 'ALLOW', r.reason)
+    assert.deepEqual(readFileSync(file('lossless')), source)
+  }
+  const cut = Buffer.from(full)
+  cut.writeUInt32LE(full.readUInt32LE(16) - 1, 16)
+  cut[cut.length - 1] = 0
+  const short = await inspectBytes('lossless', cut, pool)
+  assert.notEqual(short.status, 'COMPLETE')
+  assert.notEqual(check(short, coverOptions).state, 'ALLOW')
+  assert.equal(pool.stats().cached, 2)
 })

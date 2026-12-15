@@ -7,6 +7,8 @@
     "dist/check.d.ts",
     "dist/cli.js",
     "dist/cli.d.ts",
+    "dist/container.js",
+    "dist/container.d.ts",
     "dist/evidence.js",
     "dist/evidence.d.ts",
     "dist/image.js",

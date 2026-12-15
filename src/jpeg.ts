@@ -4,6 +4,20 @@ import { progressive } from './progressive.js'
 type Table = Map<number, number>
 type Tables = Map<number, Table>
 
+// A standalone JPEG cannot borrow quantization tables from an earlier
+// frame. Tables can be grouped, or defined between component scans.
+function readQuantizers(data: Buffer, defined: Set<number>) {
+  for (let p = 0; p < data.length; ) {
+    const spec = data[p++]!
+    const id = spec & 15,
+      width = 1 + (spec >> 4)
+    if (id > 3 || width > 2 || p + 64 * width > data.length) return false
+    for (let k = 0; k < 64; k++, p += width) if (data.readUIntBE(p, width) === 0) return false
+    defined.add(id)
+  }
+  return true
+}
+
 // DHT lists symbol counts by code length, then symbols in canonical order.
 // Prefix each code with a sentinel bit so leading zeroes remain significant.
 function readTables(data: Buffer, tables: Tables) {
@@ -127,6 +141,8 @@ export async function jpeg(
   exif: (data: Buffer | null) => void = () => {}
 ) {
   const tables: Tables = new Map()
+  const defined = new Set<number>()
+  const quantizers = new Map<number, number>()
   const seen = new Set<number>()
   let progression: ReturnType<typeof progressive> = null
   let frame: Buffer | undefined,
@@ -149,6 +165,11 @@ export async function jpeg(
         if (marker === 0xe1 && segment.toString('latin1', 0, 6) === 'Exif\0\0') exif(segment)
         if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
           if (frame || sawScan || progression) return false
+          if (segment.length !== 6 + 3 * segment[5]!) return false
+          for (let p = 6; p < segment.length; p += 3) {
+            if (quantizers.has(segment[p]!)) return false
+            quantizers.set(segment[p]!, segment[p + 2]!)
+          }
           if (marker !== 0xc2) frame = segment
           else {
             progression = progressive(segment)
@@ -156,11 +177,17 @@ export async function jpeg(
           }
         }
         if (marker === 0xc4 && !readTables(segment, tables)) return false
+        if (marker === 0xdb && !readQuantizers(segment, defined)) return false
         if (marker === 0xdd) {
           if (segment.length !== 2) return false
           interval = segment.readUInt16BE()
         }
         if (marker === 0xda) {
+          if (segment.length !== 4 + 2 * segment[0]!) return false
+          for (let i = 1; i < segment.length - 3; i += 2) {
+            const id = quantizers.get(segment[i]!)
+            if (id === undefined || !defined.has(id)) return false
+          }
           if (frame) {
             counter = baseline(frame, segment, tables, interval, seen)
           } else if (progression) counter = progression.scan(segment, tables, interval)
@@ -210,7 +237,7 @@ export async function jpeg(
         case 'low':
           remaining = length + byte - 2
           if (remaining < 0 || position + remaining > bytes) return false
-          segment = [0xc0, 0xc1, 0xc2, 0xc4, 0xda, 0xdd, 0xe1].includes(marker)
+          segment = [0xc0, 0xc1, 0xc2, 0xc4, 0xda, 0xdb, 0xdd, 0xe1].includes(marker)
             ? Buffer.alloc(remaining)
             : undefined
           if (segment && !remaining) return false

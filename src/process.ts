@@ -65,6 +65,57 @@ export const damaged = (s: string) =>
     s
   )
 
+// Native WebP decoding can conceal a short VP8 partition. Ask an independent
+// decoder to consume exactly this chunk (no padding, EXIF or next chunk).
+export async function verifyVP8(
+  binary: string,
+  file: string,
+  span: { start: number; end: number },
+  row: Stream,
+  signal: AbortSignal,
+  timeout: number
+) {
+  const { start, end } = span
+  const result = await run(
+    binary,
+    [
+      '-nostdin',
+      '-v',
+      'error',
+      '-xerror',
+      '-protocol_whitelist',
+      'file,subfile',
+      '-f',
+      'image2pipe',
+      '-frame_size',
+      String(end - start),
+      '-c:v',
+      'libvpx',
+      '-i',
+      `subfile,,start,${start},end,${end},,:${file}`,
+      '-threads:v',
+      '1',
+      '-f',
+      'framecrc',
+      'pipe:1',
+    ],
+    signal,
+    timeout
+  )
+  if (result.failure) return result.failure
+  const dimensions = /^#dimensions\s+0:\s*(\d+)x(\d+)\s*$/m.exec(result.out)
+  if (
+    result.code !== 0 ||
+    result.error.trim() ||
+    !dimensions ||
+    Number(dimensions[1]) !== row.width ||
+    Number(dimensions[2]) !== row.height ||
+    result.out.match(/^[ \t]*0,/gm)?.length !== 1
+  )
+    return 'WEBP_VP8_UNVERIFIED'
+  return null
+}
+
 export async function decode(
   binary: string,
   file: string,
@@ -134,8 +185,16 @@ export async function decode(
   if (!frames || !tb || malformed || result.out.trim() || !/^progress=end\s*$/m.test(progress))
     return summary('INCOMPLETE', 'NO_END_EVIDENCE', code)
   if (mode === 'FULL') {
+    // MP4 cover art commonly inherits the entire movie's duration. Its
+    // decoded still does not need to span the movie's playback clock.
+    if (row.attached && row.kind === 'video')
+      return frames === 1
+        ? summary('COMPLETE', 'EOF', code)
+        : summary('INCOMPLETE', 'ATTACHED_FRAME_COUNT', code)
     if (row.kind === 'video' && row.declaredFrames && BigInt(row.declaredFrames) > BigInt(frames))
       return summary('INCOMPLETE', 'SHORT_FRAME_COUNT', code)
+    if (row.aviTimingSlots !== undefined && row.declaredFrames !== String(frames))
+      return summary('INCOMPLETE', 'AVI_INDEX_CONFLICT', code)
     const d = row.streamDuration
     if (
       d &&
