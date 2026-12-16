@@ -38,6 +38,7 @@ try {
     const r: Inspection = ${JSON.stringify(report)}
     const req: EvidenceRequest = ${JSON.stringify(request)}
     const result: EvidenceResult = validateEvidence(r, req)
+    const issueState: 'BLOCK' | 'UNRESOLVED' | undefined = result.issues[0]?.state
     // @ts-expect-error file identity is required
     validateEvidence(r, { role: 'COVER', primary: 0 })
   `)

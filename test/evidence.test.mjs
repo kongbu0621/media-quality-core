@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
@@ -16,9 +16,14 @@ async function fixture(name, ...output) {
   execFileSync('ffmpeg', [
     '-v', 'error', '-nostdin', '-f', 'lavfi', '-i', 'testsrc2=s=64x48:d=0.2:r=10', ...output, file
   ])
+  return read(name)
+}
+
+async function read(name, mode = 'FULL') {
+  const file = join(dir, name)
   const bytes = readFileSync(file)
   const expected = { sha256: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length }
-  const report = await inspect(file)
+  const report = await inspect(file, { mode })
   const opts = { role: name.endsWith('mp4') ? 'VIDEO' : 'COVER', primary: 0, expected }
   return { report, opts }
 }
@@ -109,6 +114,65 @@ test('invalid, partial and cancelled reports cannot supply current delivery fact
     { mode: 'SAMPLE' }, { mode: 'PROBE' }, { status: 'CANCELLED' }, { reason: 'INPUT_CHANGED' },
     { status: 'FUTURE' }, { inventoryComplete: false }, { checkedStreams: [] }, { audioSignal: 'PRESENT' },
   ]) fails(png, (r) => Object.assign(r, change))
+})
+
+test('damage applies only to the inspected bytes under a current, consistent context', async () => {
+  const bytes = readFileSync(join(dir, 'one.png'))
+  bytes[29] ^= 8 // invalid IHDR CRC
+  writeFileSync(join(dir, 'damaged.png'), bytes)
+  writeFileSync(join(dir, 'header.mp4'), readFileSync(join(dir, 'tracks.mp4')).subarray(0, 16))
+  const broken = await read('damaged.png')
+  const header = await read('header.mp4', 'PROBE')
+  assert.equal(broken.report.reason, 'DECODE_ERROR')
+  assert.equal(header.report.reason, 'PROBE_ERROR')
+  for (const item of [broken, header, await read('damaged.png', 'SAMPLE'), await read('header.mp4')]) {
+    const { report, opts } = item
+    const result = validateEvidence(report, opts)
+    assert.equal(result.state, 'BLOCK')
+    assert.equal(result.issues.find(i => i.code === report.reason)?.state, 'BLOCK')
+    assert.equal(result.issues.find(i => i.code === 'STREAM_SET')?.state, 'UNRESOLVED')
+    for (const key of ['configDigest', 'toolchainDigest']) {
+      const expected = { ...opts.expected, [key]: '0'.repeat(64) }
+      assert.equal(validateEvidence(report, { ...opts, expected }).state, 'UNRESOLVED')
+    }
+    for (const edit of [
+      r => delete r.inspector, r => r.inspector = '0.1.0-alpha.1', r => r.inspector = 'future',
+      r => delete r.tools, r => delete r.tools.binding, r => r.tools.ffprobe += '-other',
+      r => r.mode = 'unknown', r => r.reason = 'FUTURE', r => r.reason = 'REQUEST_COVERED',
+    ]) fails(item, edit)
+  }
+  fails(broken, r => r.checkedStreams[0].index++)
+  fails(broken, r => r.checkedStreams[0].status = 'COMPLETE')
+  fails(broken, r => r.checkedStreams[0].reason = 'FUTURE')
+  fails(header, r => r.inventoryComplete = true)
+  for (const reason of ['REQUEST_COVERED', 'DECODE_ERROR', 'PROBE_ERROR', 'FUTURE']) {
+    fails(png, r => Object.assign(r, { status: 'INVALID', reason }))
+  }
+})
+
+test('decoded range must be able to cover its own stream, including the final packet allowance', async () => {
+  const item = await fixture('sound.mp4', '-f', 'lavfi', '-i', 'sine=d=1', '-c:a', 'aac', '-c:v', 'mpeg4')
+  const { report, opts } = item
+  report.checkedStreams.reverse()
+  assert.deepEqual(report.streamInventory.map(s => s.kind), ['video', 'audio'])
+  assert.equal(validateEvidence(report, opts).state, 'ALLOW')
+  for (const s of report.streamInventory) {
+    assert.ok(s.streamDuration)
+    const bad = structuredClone(report)
+    const row = bad.checkedStreams.find(c => c.index === s.index)
+    row.range = { start: '-2', end: '-1', timeBase: '1/44100' }
+    assert.deepEqual(check(bad).uncovered, [s.index])
+    assert.equal(validateEvidence(bad, opts).state, 'UNRESOLVED')
+    // End and start are output ticks, independent of the input time base.
+    // The declared duration can equal twice the span but cannot exceed it.
+    const { numerator, denominator } = s.streamDuration
+    const start = -(10n ** 18n)
+    const end = start + BigInt(numerator)
+    row.range = { start: String(start), end: String(end), timeBase: '1/' + (2n * BigInt(denominator)) }
+    assert.equal(validateEvidence(bad, opts).state, 'ALLOW')
+    row.range.end = String(end - 1n)
+    assert.equal(validateEvidence(bad, opts).state, 'UNRESOLVED')
+  }
 })
 
 test('each picture needs its own complete frame count and display evidence', () => {

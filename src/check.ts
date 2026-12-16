@@ -1,6 +1,6 @@
 import { imageDisplayVersion, imageSpec, isHash, videoSpec } from './model.js'
 import type { Inspection } from './model.js'
-import { coverage, dimension, fraction, index, positive, record, seconds, text } from './evidence.js'
+import { coverage, dimension, fraction, hasContext, index, positive, record, seconds, text } from './evidence.js'
 
 export interface Constraints {
   expected?: { sha256: string; byteLength: number }
@@ -89,12 +89,7 @@ export function check(r: Inspection, c: Constraints = {}) {
     r?.status === 'COMPLETE' &&
     r.mode === 'FULL' &&
     (!positive(r.byteLength) ||
-      !isHash(r.configDigest) ||
-      !isHash(r.toolchainDigest) ||
-      !text(r.inspector) ||
-      !text(r.tools?.ffprobe) ||
-      !text(r.tools?.ffmpeg) ||
-      (r.tools.magick !== undefined && !text(r.tools.magick)) ||
+      !hasContext(r) ||
       r.reason !== 'REQUEST_COVERED' ||
       r.sampleMs !== null)
   )

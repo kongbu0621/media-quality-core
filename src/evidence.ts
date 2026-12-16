@@ -1,10 +1,21 @@
-import { streamClock } from './model.js'
-import type { Coverage, Stream, Time } from './model.js'
+import { isHash, streamClock } from './model.js'
+import type { Coverage, Inspection, Stream, Time } from './model.js'
 
 export const record = (v: unknown) => v !== null && typeof v === 'object' && !Array.isArray(v)
 export const index = (n: number) => Number.isSafeInteger(n) && n >= 0
 export const positive = (n: number | null) => n !== null && index(n) && n > 0
 export const text = (s: unknown): s is string => typeof s === 'string' && s.length > 0 && s === s.trim()
+
+export function hasContext(r: Inspection) {
+  return (
+    isHash(r.configDigest) &&
+    isHash(r.toolchainDigest) &&
+    text(r.inspector) &&
+    text(r.tools?.ffprobe) &&
+    (r.mode === 'PROBE' ? r.tools.ffmpeg === null : text(r.tools.ffmpeg)) &&
+    (r.tools.magick === undefined || text(r.tools.magick))
+  )
+}
 
 function decoded(stream: Stream, row: Coverage) {
   if (
@@ -16,15 +27,26 @@ function decoded(stream: Stream, row: Coverage) {
   )
     return false
   const range = row.range
+  const base = streamClock(range?.timeBase)
   if (
     !range ||
     typeof range.start !== 'string' ||
     typeof range.end !== 'string' ||
-    typeof range.timeBase !== 'string' ||
     !/^-?\d{1,64}$/.test(range.start) ||
     !/^-?\d{1,64}$/.test(range.end) ||
-    !/^[1-9]\d*\/[1-9]\d*$/.test(range.timeBase) ||
-    BigInt(range.start) > BigInt(range.end)
+    !base
+  )
+    return false
+  const span = BigInt(range.end) - BigInt(range.start)
+  if (span < 0n) return false
+  // FULL permits one final packet of slack. Inspection/v1 omits its
+  // duration, but that packet cannot be longer than the entire range.
+  // Attached stills may inherit the movie duration and do not span it.
+  const duration = seconds(stream.streamDuration, stream)
+  if (
+    duration && !(stream.kind === 'video' && stream.attached) &&
+    2n * span * BigInt(base[1]!) * BigInt(duration.denominator) <
+      BigInt(duration.numerator) * BigInt(base[2]!)
   )
     return false
   const count = stream.declaredFrames
