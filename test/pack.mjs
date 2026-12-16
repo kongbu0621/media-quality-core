@@ -25,15 +25,17 @@ try {
       if (/^(node:)?(fs|child_process)(\\/|$)/.test(id)) throw Error('unexpected dependency ' + id)
       return next(id, context)
     }})
-    const { isEvidenceEnvelope, validateEvidence } = await import('${pkg.name}/evidence')
+    const { imagePixelAspect, isEvidenceEnvelope, validateEvidence } = await import('${pkg.name}/evidence')
     const report = ${JSON.stringify(report)}
+    if (imagePixelAspect('72:36') !== '2:1') throw Error('aspect')
     if (!isEvidenceEnvelope(report) || validateEvidence(report, ${JSON.stringify(request)}).state !== 'ALLOW') throw Error('invalid evidence')
   `
   run(process.execPath, '--input-type=module', '-e', source)
 
   writeFileSync(join(dir, 'usage.ts'), `
     import type { Inspection } from '${pkg.name}'
-    import { evidenceContract, validateEvidence, type EvidenceRequest, type EvidenceResult } from '${pkg.name}/evidence'
+    import { imagePixelAspect, evidenceContract, validateEvidence, type EvidenceRequest, type EvidenceResult } from '${pkg.name}/evidence'
+    const aspect: string | null = imagePixelAspect('4:2')
     const v: 'MediaEvidence/v1' = evidenceContract
     const r: Inspection = ${JSON.stringify(report)}
     const req: EvidenceRequest = ${JSON.stringify(request)}

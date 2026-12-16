@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, test } from 'node:test'
 import { check, inspect, validateEvidence as rootValidate } from '@kongbu0621/media-quality-core'
-import { evidenceContract, isEvidenceEnvelope, validateEvidence } from '@kongbu0621/media-quality-core/evidence'
+import { evidenceContract, imagePixelAspect, isEvidenceEnvelope, validateEvidence } from '@kongbu0621/media-quality-core/evidence'
 
 const dir = mkdtempSync(join(tmpdir(), 'quality-contract-'))
 after(() => rmSync(dir, { recursive: true, force: true }))
@@ -324,5 +324,79 @@ test('a failed track permits partial coverage but completed siblings must match 
     assert.equal(validateEvidence(report, opts).state, 'BLOCK')
     report.checkedStreams.shift()
     assert.equal(validateEvidence(report, opts).state, 'BLOCK')
+  }
+})
+
+test('damage requires a coherent result for each attempted decode, including unfinished tracks', async () => {
+  for (const mode of ['FULL', 'SAMPLE']) {
+    const item = await read('tracks.mp4', mode)
+    const { report, opts } = item
+    Object.assign(report, { status: 'INVALID', reason: 'DECODE_ERROR' })
+    Object.assign(report.checkedStreams[1], { status: 'INVALID', reason: 'DECODE_ERROR' })
+    const peer = report.checkedStreams[0]
+    assert.ok(peer.frames > 1)
+    assert.equal(validateEvidence(report, opts).state, 'BLOCK')
+    if (mode === 'FULL') {
+      fails(item, r => r.streamInventory[0].attached = true, 'CONFLICTING_REPORT')
+      fails(item, r => r.streamInventory[0].geometryFrames++, 'CONFLICTING_REPORT')
+    }
+    Object.assign(peer, { status: 'INCOMPLETE', reason: 'TOOL_ERROR' })
+    assert.equal(validateEvidence(report, opts).state, 'BLOCK')
+    for (const kind of ['audio', 'subtitle', 'unknown', 'future'])
+      fails(item, r => r.streamInventory[0].kind = kind, 'CONFLICTING_REPORT')
+    for (const reason of ['ABORTED', 'UNSUPPORTED_STREAM', 'FUTURE', 'REQUEST_COVERED'])
+      fails(item, r => r.checkedStreams[0].reason = reason, 'CONFLICTING_REPORT')
+    for (const reason of ['SHORT_DECODE', 'SHORT_FRAME_COUNT', 'AVI_INDEX_CONFLICT', 'ATTACHED_FRAME_COUNT',
+      'IMAGE_DIMENSIONS_UNVERIFIED'])
+      fails(item, r => r.checkedStreams[0].reason = reason, 'CONFLICTING_REPORT')
+    if (mode === 'FULL') {
+      peer.reason = 'SHORT_FRAME_COUNT'
+      report.streamInventory[0].declaredFrames = String(peer.frames + 1)
+      assert.equal(validateEvidence(report, opts).state, 'BLOCK')
+      peer.reason = 'SHORT_DECODE'
+      report.streamInventory[0].declaredFrames = null
+      peer.range = { start: '0', end: '1', timeBase: '1/100' }
+      assert.equal(validateEvidence(report, opts).state, 'BLOCK')
+    }
+
+    // Undecoded tracks can coexist with damage on a different track.
+    report.streamInventory[0] = { index: 0, kind: 'subtitle', attached: false }
+    Object.assign(peer, { reason: 'UNSUPPORTED_STREAM', exitCode: null, frames: 0, range: null })
+    assert.equal(validateEvidence(report, opts).state, 'BLOCK')
+    for (const edit of [
+      r => { r.reason = 'DECODE'; r.checkedStreams.pop() },
+      r => r.streamInventory[0].kind = 'future',
+      r => r.checkedStreams[0].exitCode = 0,
+      r => Object.assign(r.checkedStreams[0], { frames: 1, range: { start: '0', end: '1', timeBase: '1/25' } })
+    ]) fails(item, edit, 'CONFLICTING_REPORT')
+  }
+})
+
+test('only a single FULL attachment frame can coexist with confirmed damage', async () => {
+  const item = await fixture('attached.mp4', '-i', join(dir, 'one.png'), '-map', '0:v', '-map', '1:v',
+    '-c:v:0', 'mpeg4', '-c:v:1', 'copy', '-disposition:v:1', 'attached_pic')
+  const { report, opts } = item
+  assert.equal(report.status, 'COMPLETE')
+  assert.equal(report.streamInventory[1].attached, true)
+  assert.equal(report.checkedStreams[1].frames, 1)
+  Object.assign(report, { status: 'INVALID', reason: 'DECODE_ERROR' })
+  Object.assign(report.checkedStreams[0], { status: 'INVALID', reason: 'DECODE_ERROR' })
+  assert.equal(validateEvidence(report, opts).state, 'BLOCK')
+  fails(item, r => r.checkedStreams[1].frames++, 'CONFLICTING_REPORT')
+})
+
+test('cover pixel ratios use exact positive measurements independently of display coverage', () => {
+  const partial = structuredClone(png)
+  const stream = partial.report.streamInventory[0]
+  Object.assign(stream, { displayWidth: null, displayHeight: null })
+  for (const pixelAspect of ['0:1', '1:0', '0:0', '01:1', '1:10000000000']) {
+    assert.equal(imagePixelAspect(pixelAspect), null)
+    fails(partial, r => { r.streamInventory[0].pixelAspect = pixelAspect }, 'CONFLICTING_REPORT')
+  }
+  for (const [value, normalized] of [[null, null], ['4:2', '2:1'], ['72:72', '1:1'],
+    ['4294967294:4294967292', '2147483647:2147483646']]) {
+    assert.equal(imagePixelAspect(value), normalized)
+    stream.pixelAspect = value
+    assert.equal(validateEvidence(partial.report, partial.opts).state, 'ALLOW')
   }
 })

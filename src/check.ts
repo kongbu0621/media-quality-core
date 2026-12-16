@@ -59,11 +59,7 @@ export function check(r: Inspection, c: Constraints = {}) {
   if (!validIndices) issue('indices', 'INVALID_INDICES')
   const streams = Array.isArray(r?.streamInventory) ? r.streamInventory : []
   const rows = Array.isArray(r?.checkedStreams) ? r.checkedStreams : []
-  const { complete, extra, unknown, missing, uncovered } = coverage(
-    streams,
-    rows,
-    validIndices ? indices : undefined
-  )
+  const { complete, extra, unknown, missing, uncovered } = coverage(r, validIndices ? indices : undefined)
 
   const bound =
     record(r) &&

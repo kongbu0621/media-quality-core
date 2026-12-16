@@ -4,7 +4,7 @@
 
 从本地媒体文件提取可复核的属性和完整性证据，让剪辑和发布工具复用检测结果。首轮覆盖视频、内含音轨与封面图片。
 
-0.1.0-alpha.5 支持本地媒体探测、抽样、逐流完整解码和离线证据验证。无运行时 npm 依赖。
+0.1.0-alpha.6 支持本地媒体探测、抽样、逐流完整解码和离线证据验证。无运行时 npm 依赖。
 
 ## 本地验证
 
@@ -118,3 +118,16 @@ if (result.state !== 'ALLOW') console.log(result.issues)
 ### alpha.5 损坏证据复核
 
 某轨解码失败时，其他轨可以尚未检查或未完成。已声明完成的轨仍须符合本次检测模式，音频不能带有画面尺寸。遇到矛盾时，`validateEvidence` 返回 `UNRESOLVED`，请重新检测。真实的部分解码失败仍可作为阻断依据。检查器标识、完整性版本及报告格式均沿用原值。
+
+### alpha.6 像素比与损坏判定
+
+`imagePixelAspect(value: string | null): string | null` 可从根入口或 `/evidence` 导入。它返回图片已知像素比的最简正整数表示。未知或无效输入返回 `null`，不能当作方形像素。它仅用于比较，不能独立证明显示尺寸、检测覆盖或文件身份。
+
+```ts
+import { imagePixelAspect } from '@kongbu0621/media-quality-core/evidence'
+
+const same = imagePixelAspect('4:2') === imagePixelAspect('2:1') // true
+const unknown = imagePixelAspect(null) // null
+```
+
+正式封面报告允许缺少测量值（`null`），显式声明的零比例或非法比例要求重新检测。某一轨损坏时也会核实旁轨所声称的完成或中断原因。保留既有报告格式及检查器标识。

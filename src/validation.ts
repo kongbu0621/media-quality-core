@@ -1,11 +1,11 @@
 import { types } from 'node:util'
 import { check } from './check.js'
 import {
-  completedDecode, decodableStream, decodedRange, dimension, hasContext, index, pairStreams, positive,
-  record, seconds, text
+  decodeOutcome, dimension, hasContext, imagePixelAspect, index, pairStreams, positive, record, seconds, text
 } from './evidence.js'
 import { hash, imageDisplayVersion, inspector, isHash, streamClock, toolBinding, type Inspection, type Stream } from './model.js'
 
+export { imagePixelAspect }
 export const evidenceContract = 'MediaEvidence/v1'
 
 export interface EvidenceRequest {
@@ -143,27 +143,18 @@ function damageObserved(r: Inspection) {
   // witnessed it still needs a unique source and a coherent decode record.
   const { inventory, checks, invalid, duplicate } = pairStreams(r.streamInventory, r.checkedStreams)
   if (invalid || duplicate.size) return false
+  let attempted = false
   let failed = false
   for (const [i, c] of checks) {
     const stream = inventory.get(i)!
     if (c.mode !== r.mode) return false
-    if (c.status === 'COMPLETE') {
-      if (!decodableStream(stream) || !completedDecode(stream, c)) return false
-      continue
-    }
-    if (
-      !index(c.frames) || (c.exitCode !== null && !index(c.exitCode)) ||
-      (c.frames === 0 ? c.range !== null : !decodedRange(c)) || !text(c.reason)
-    ) return false
-    if (c.status === 'INVALID') {
-      if (c.reason !== 'DECODE_ERROR' || !decodableStream(stream)) return false
-      failed = true
-    } else if (
-      c.status !== 'INCOMPLETE' || ['EOF', 'PREFIX', 'METADATA_ONLY', 'DECODE_ERROR'].includes(c.reason)
-    ) return false
+    const outcome = decodeOutcome(stream, c, r)
+    if (!outcome || (stream.geometryFrames !== undefined && stream.geometryFrames !== c.frames)) return false
+    if (outcome !== 'UNSUPPORTED') attempted = true
+    if (outcome === 'INVALID') failed = true
   }
-  // v1 also accepts a report-level DECODE diagnostic.
-  return r.reason === 'DECODE' || (r.reason === 'DECODE_ERROR' && failed)
+  // A legacy report-level DECODE still needs an attempted decode.
+  return r.reason === 'DECODE' ? attempted : r.reason === 'DECODE_ERROR' && failed
 }
 
 /**
@@ -210,6 +201,8 @@ export function validateEvidence(report: unknown, opts: EvidenceRequest): Eviden
   for (const [i, s] of r.streamInventory.entries()) {
     const path = 'streamInventory[' + i + ']'
     if (!metadata(s)) return unresolved(path, 'CONFLICTING_REPORT')
+    if (role === 'COVER' && s.pixelAspect !== null && imagePixelAspect(s.pixelAspect) === null)
+      return unresolved(path + '.pixelAspect', 'CONFLICTING_REPORT')
     if (!display(s)) return unresolved(path, 'DISPLAY_CONFLICT')
     if (role === 'VIDEO' && s.kind === 'video') {
       if (s.geometryFrames !== frames.get(s.index))

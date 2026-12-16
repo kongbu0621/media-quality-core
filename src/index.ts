@@ -26,7 +26,7 @@ import { imageGeometry } from './orientation.js'
 export type * from './model.js'
 export { check, type Constraints } from './check.js'
 
-export { evidenceContract, isEvidenceEnvelope, validateEvidence, type EvidenceRequest, type EvidenceResult } from './validation.js'
+export { evidenceContract, imagePixelAspect, isEvidenceEnvelope, validateEvidence, type EvidenceRequest, type EvidenceResult } from './validation.js'
 
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0 && n <= 2147483647
 
