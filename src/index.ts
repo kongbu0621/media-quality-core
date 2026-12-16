@@ -6,6 +6,8 @@ import { join } from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import {
   decimal,
+  inspector,
+  toolBinding,
   hash,
   imageSpec,
   imageCheckVersions,
@@ -24,7 +26,8 @@ import { imageGeometry } from './orientation.js'
 export type * from './model.js'
 export { check, type Constraints } from './check.js'
 
-const inspector = '0.1.0-alpha.1'
+export { evidenceContract, imagePixelAspect, isEvidenceEnvelope, validateEvidence, type EvidenceRequest, type EvidenceResult } from './validation.js'
+
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0 && n <= 2147483647
 
 class InputChanged extends Error {}
@@ -273,6 +276,7 @@ export function createInspector(maxEntries = 16) {
       base.tools = { ffprobe: probe?.version ?? null, ffmpeg: decoder?.version ?? null }
       if (magick) base.tools.magick = magick.version
       base.toolchainDigest = hash(candidate ? [probe, decoder, magick] : [probe, decoder])
+      base.tools.binding = toolBinding(base)
       if (!probe || (!decoder && mode !== 'PROBE')) return { ...base, reason: 'TOOL_UNAVAILABLE' }
       const key = hash([identity, base.configDigest, base.toolchainDigest])
       report = cache.get(key)

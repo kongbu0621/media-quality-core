@@ -1,3 +1,5 @@
+import { imageRatio } from './evidence.js'
+
 // Only IFD0 describes the original image. The thumbnail's orientation is
 // independent. Never infer an exact quarter turn from a reflection or a
 // malformed/ambiguous tag. Keep encoded dimensions usable in those cases.
@@ -36,12 +38,10 @@ function readOrientation(t: Buffer | null) {
   }
 }
 
-// ffprobe may reduce 72:72 to 1:1 while framecrc keeps 72/72.
-// Densities can be 32-bit values, so compare without floating-point rounding.
 export function agreesWithAspect(probed: string | null, pair: [number, number] | null | undefined) {
-  const ratio = /^([1-9]\d{0,9}):([1-9]\d{0,9})$/.exec(probed ?? '')
-  if (!pair || !pair[0] || !pair[1] || !ratio) return false
-  return BigInt(pair[0]) * BigInt(ratio[2]!) === BigInt(pair[1]) * BigInt(ratio[1]!)
+  const ratio = imageRatio(probed)
+  return !!pair && !!pair[0] && !!pair[1] && !!ratio &&
+    BigInt(pair[0]) * ratio[1] === BigInt(pair[1]) * ratio[0]
 }
 
 export type ImageGeometry = ReturnType<typeof imageGeometry>

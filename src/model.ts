@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto'
 
+// Producer protocol. A compatible package update need not change this value.
+export const inspector = '0.1.0-alpha.2'
 export type Mode = 'PROBE' | 'SAMPLE' | 'FULL'
 export type Status = 'COMPLETE' | 'INCOMPLETE' | 'INVALID' | 'CANCELLED'
 export interface Options {
@@ -62,7 +64,7 @@ export interface Inspection {
   byteLength: number | null
   configDigest: string
   toolchainDigest: string
-  tools: { ffprobe: string | null; ffmpeg: string | null; magick?: string | null }
+  tools: { ffprobe: string | null; ffmpeg: string | null; magick?: string | null; binding?: string }
   mode: Mode
   sampleMs: number | null
   inventoryComplete: boolean
@@ -84,8 +86,15 @@ export interface Inspection {
   containerIntegrity?: 'ISO_BOXES' | 'AVI_RIFF'
   /** No loudness analysis is performed. */
   audioSignal: 'UNKNOWN'
+  /** Optional human-readable observations. Never a source of delivery facts. */
+  diagnostics?: Record<string, string>
 }
 export const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+// The toolchain hash includes private binary names and full version output.
+// Bind visible versions to both opaque digests without disclosing those names.
+export function toolBinding(r: Inspection) {
+  return hash([r.toolchainDigest, r.configDigest, r.tools.ffprobe, r.tools.ffmpeg, r.tools.magick ?? null])
+}
 export const isHash = (s: unknown): s is string => typeof s === 'string' && /^[a-f0-9]{64}$/.test(s)
 
 // Display evidence can expire without invalidating encoded dimensions.

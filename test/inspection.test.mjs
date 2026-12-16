@@ -1316,6 +1316,7 @@ test('a one-frame MP4 attachment is neither short playback nor an independent co
     assert.equal(check(r, coverOptions).state, 'UNRESOLVED')
     const decision = check(r, { role: 'VIDEO', primary: 0 })
     assert.equal(decision.state, 'UNRESOLVED')
+    assert.deepEqual(decision.uncovered, [])
     assert.ok(decision.issues.some((x) => x.code === 'ATTACHED_PICTURE'))
   }
 })
