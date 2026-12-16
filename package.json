@@ -1,6 +1,6 @@
 {
   "name": "@kongbu0621/media-quality-core",
-  "version": "0.1.0-alpha.1",
+  "version": "0.1.0-alpha.2",
   "type": "module",
   "files": [
     "dist/check.js",
@@ -26,12 +26,18 @@
     "dist/process.js",
     "dist/process.d.ts",
     "dist/progressive.js",
-    "dist/progressive.d.ts"
+    "dist/progressive.d.ts",
+    "dist/validation.js",
+    "dist/validation.d.ts"
   ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./evidence": {
+      "types": "./dist/validation.d.ts",
+      "import": "./dist/validation.js"
     }
   },
   "types": "./dist/index.d.ts",
@@ -44,6 +50,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "npm run build && node --test test/*.test.mjs",
+    "test:pack": "npm run build && node test/pack.mjs",
     "prepack": "npm run build && node -e \"require('node:fs').chmodSync('dist/cli.js', 0o755)\""
   },
   "devDependencies": {

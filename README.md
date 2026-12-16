@@ -4,7 +4,7 @@
 
 从本地媒体文件提取可复核的属性和完整性证据，让剪辑和发布工具复用检测结果。首轮覆盖视频、内含音轨与封面图片。
 
-P0a 预发布版已实现本地媒体探测、抽样和逐流完整解码。无运行时 npm 依赖。
+0.1.0-alpha.2 支持本地媒体探测、抽样、逐流完整解码和离线证据验证。无运行时 npm 依赖。
 
 ## 本地验证
 
@@ -17,6 +17,7 @@ P0a 预发布版已实现本地媒体探测、抽样和逐流完整解码。无�
 ```sh
 npm ci
 npm test
+npm run test:pack
 npm pack
 node dist/cli.js "我的视频.mp4" FULL
 ```
@@ -36,6 +37,40 @@ console.log(check(report, {primary:0, requireAudio:true}))
 解码时需要最终进度为 `progress=end`。错误诊断超出输出上限时停止该进程，不能据此判定完整。临时目录名称不会作为媒体损坏的依据。曾遇到解码工具输出异常或旧报告误判损坏时，建议用原文件重新检测。
 
 同一实例仅在字节、配置和工具链一致时共享检测。缓存位于内存，命中仍须读取输入并核对工具版本。`check` 另行要求全文件覆盖，列出多余、缺失、未知及未覆盖的流。检测时支持常见 MOV/MP4、Matroska/WebM、AVI、MPEG-TS 和单图 PNG/JPEG/WebP。不接收播放列表。非方形像素或无法确定的旋转不推测显示尺寸。没有响度或静音判定。
+
+## 在另一进程复核检测证据
+
+在检测端执行 FULL，将 `Inspection/v1` 原件连同其可信来源保存。消费端只需 Node.js 24。使用独立记录的文件身份、主流索引及用途调用 `validateEvidence`，不需要本地安装解码工具。
+
+```js
+import { evidenceContract, validateEvidence } from '@kongbu0621/media-quality-core/evidence'
+
+export function reviewCover(report, selected) {
+  if (evidenceContract !== 'MediaEvidence/v1') throw Error('请核对检测包版本')
+  const { primary, sha256, byteLength } = selected
+  const result = validateEvidence(report, {
+    role: 'COVER', primary, expected: { sha256, byteLength }
+  })
+  if (result.state !== 'ALLOW') return result.issues
+  return []
+}
+```
+
+公开子路径和包根导出同一组接口。包根另有文件检查功能。仅复核 JSON 时使用子路径，避免加载文件和子进程模块。
+
+| 入口 | 适用问题 |
+|---|---|
+| `inspect` | 对当前输入实际执行哪些检测，覆盖哪些流 |
+| `check` | 一份报告是否满足给定的通用要求，如音轨和编码尺寸限制 |
+| `validateEvidence` | 在指定用途下能否整体复用报告中的文件、覆盖、时间和几何事实 |
+| `isEvidenceEnvelope` | 旧记录是否使用已知字段集合。只用于读取前的结构检查，不能据此复用检测结论 |
+
+`validateEvidence(report, { role, primary, expected })` 接收未知报告并同步返回 `{ state, issues }`，每个问题包含 `code` 与 `path`。用途必须是 `VIDEO` 或 `COVER`，主流编号以原清单为准。文件摘要必须是小写十六进制 SHA-256，字节数为正安全整数。复用缓存时可在 `expected` 中另传独立保存的 `configDigest`、`toolchainDigest`。发现变化时重新检测。
+
+- 仅接受 `ALLOW`。与选定文件相符且已确认损坏时返回 `BLOCK`。证据不足、输入变动、版本不兼容或报告矛盾时返回 `UNRESOLVED`。完整检查仍可能有未知显示尺寸，遇到具体限制时继续判定该轴。
+- 旧报告可保留用于追溯。旧检查器、缺少检测上下文绑定、缺少某个画面流的逐帧检查或缺少单图方向依据时，重新运行当前检查器的 FULL。保持旧记录原样。原有 `check` 仍能独立检查较窄的条件。
+- 唯一开放的扩展是可选顶层 `diagnostics` 字符串字典。内容仅供诊断，不改变测量值或判定。其他未知字段和未识别的关键值不能作为通过依据。
+- 必须由可信检查器提供原件。上下文摘要只校验记录的一致性，不能认证来源。重新使用路径前还要核对实际字节。使用方建立批准记录时应覆盖整份报告，包含可选诊断。
 
 ## 核对视频与封面
 
@@ -62,7 +97,7 @@ if (result.state !== 'ALLOW') console.log(result.issues)
 
 ## 职责范围
 
-按通用条件检查媒体事实。各平台的限制、发布策略和自动修复由调用方或其他组件负责。向预演或规格组件传入历史报告之前，对照待用文件的摘要、字节长度、用途及实际限制调用当前版本的 `check`。下游可以理解 `Inspection/v1` 的通用字段，但未必知道哪个版本的图片检查已经过期。
+按通用条件检查媒体事实。各平台的限制、发布策略和自动修复由调用方或其他组件负责。整体复用历史报告时，调用当前版本的 `validateEvidence`。检测算法版本由本包维护。消费方按需调用 `check` 处理其他通用约束。
 
 ## 首个验收场景
 
