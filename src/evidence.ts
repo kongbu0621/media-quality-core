@@ -34,17 +34,28 @@ export function decodedRange(row: Coverage) {
   return { span, base }
 }
 
-function decoded(stream: Stream, row: Coverage) {
+// Audio may omit picture fields on historical reports, but it cannot
+// carry measured picture geometry, even when reporting decoder failure.
+export function decodableStream(s: Stream) {
+  const picture = s.width != null || s.height != null || s.displayWidth != null ||
+    s.displayHeight != null || s.pixelAspect != null || s.geometryFrames !== undefined
+  return typeof s.attached === 'boolean' && (s.kind === 'video' || (s.kind === 'audio' && !picture))
+}
+
+// A complete row carries the same claims in a successful inspection and
+// alongside a failed track. Only FULL promises the entire stream.
+export function completedDecode(stream: Stream, row: Coverage) {
   if (
     row.status !== 'COMPLETE' ||
-    row.mode !== 'FULL' ||
-    row.reason !== 'EOF' ||
+    (row.mode !== 'FULL' && row.mode !== 'SAMPLE') ||
+    row.reason !== (row.mode === 'FULL' ? 'EOF' : 'PREFIX') ||
     row.exitCode !== 0 ||
     !positive(row.frames)
   )
     return false
   const range = decodedRange(row)
   if (!range) return false
+  if (row.mode === 'SAMPLE') return true
   const { span, base } = range
   // FULL permits one final packet of slack. Inspection/v1 omits its
   // duration, but that packet cannot be longer than the entire range.
@@ -108,14 +119,9 @@ export function coverage(streams: Stream[], rows: Coverage[], indices?: number[]
   const unknown: number[] = [],
     uncovered: number[] = []
   for (const [i, s] of inventory) {
-    // An inconsistent kind cannot turn a second picture into proof of
-    // audio coverage. A historical audio row may omit picture fields.
-    const picture = s.width != null || s.height != null || s.displayWidth != null ||
-      s.displayHeight != null || s.pixelAspect != null || s.geometryFrames !== undefined
-    if (!['audio', 'video'].includes(s.kind) || typeof s.attached !== 'boolean' ||
-      (s.kind === 'audio' && picture)) unknown.push(i)
+    if (!decodableStream(s)) unknown.push(i)
     const row = checks.get(i)
-    if (!row || duplicate.has(i) || !decoded(s, row)) uncovered.push(i)
+    if (!row || duplicate.has(i) || row.mode !== 'FULL' || !completedDecode(s, row)) uncovered.push(i)
   }
   const complete =
     !invalid && actual.length > 0 && !extra.length && !missing.length && !unknown.length && !uncovered.length

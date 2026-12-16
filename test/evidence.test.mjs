@@ -276,6 +276,7 @@ test('a decode diagnostic cannot attribute damage to an ambiguous stream or cont
     r => r.streamInventory.push({ ...r.streamInventory[0], kind: 'audio' }),
     r => r.checkedStreams.push({ ...png.report.checkedStreams[0] }),
     r => r.checkedStreams.unshift({ ...png.report.checkedStreams[0] }),
+    r => r.checkedStreams[0].mode = 'SAMPLE',
     r => delete r.checkedStreams[0].frames,
     r => r.checkedStreams[0].frames = -1,
     r => { r.checkedStreams[0].frames = -1; r.checkedStreams[0].range = png.report.checkedStreams[0].range },
@@ -283,9 +284,45 @@ test('a decode diagnostic cannot attribute damage to an ambiguous stream or cont
     r => r.checkedStreams[0].exitCode = -1,
     r => r.checkedStreams[0].range = { start: '0', end: '-1', timeBase: '1/25' },
     r => r.streamInventory[0].kind = 'subtitle',
+    r => r.streamInventory[0].kind = 'audio',
+    r => r.streamInventory[0].attached = null,
     r => { r.checkedStreams[0].frames = 1; r.checkedStreams[0].range = { start: '2', end: '1', timeBase: '1/25' } },
     r => { r.reason = 'DECODE'; r.checkedStreams = [{}] },
     r => { r.reason = 'DECODE'; r.checkedStreams[0].status = 'CANCELLED' },
     r => { r.reason = 'DECODE'; r.checkedStreams[0].index++ }
   ]) fails(broken, edit, 'CONFLICTING_REPORT')
+})
+
+test('a report-level diagnostic cannot contradict a complete or incomplete row', () => {
+  const damaged = structuredClone(png)
+  const { report, opts } = damaged
+  Object.assign(report, { status: 'INVALID', reason: 'DECODE' })
+  assert.equal(validateEvidence(report, opts).state, 'BLOCK')
+  for (const patch of [
+    { exitCode: 1 }, { exitCode: null }, { frames: 0, range: null }, { range: null }, { reason: 'PREFIX' },
+    { status: 'INCOMPLETE' }, { status: 'INCOMPLETE', reason: 'DECODE_ERROR' },
+    { status: 'INCOMPLETE', reason: 'PREFIX' }, { status: 'INCOMPLETE', reason: 'METADATA_ONLY' }
+  ]) fails(damaged, r => Object.assign(r.checkedStreams[0], patch), 'CONFLICTING_REPORT')
+})
+
+test('a failed track permits partial coverage but completed siblings must match their decode mode', async () => {
+  for (const mode of ['FULL', 'SAMPLE']) {
+    const item = await read('tracks.mp4', mode)
+    const { report, opts } = item
+    assert.equal(report.status, 'COMPLETE')
+    Object.assign(report, { status: 'INVALID', reason: 'DECODE_ERROR' })
+    Object.assign(report.checkedStreams[1], { status: 'INVALID', reason: 'DECODE_ERROR' })
+    assert.equal(validateEvidence(report, opts).state, 'BLOCK')
+    for (const edit of [
+      r => r.streamInventory[0].kind = 'audio',
+      r => r.checkedStreams[0].exitCode = 1,
+      r => r.checkedStreams[0].reason = mode === 'FULL' ? 'PREFIX' : 'EOF'
+    ]) fails(item, edit, 'CONFLICTING_REPORT')
+    report.streamInventory[0].declaredFrames = '100'
+    assert.equal(validateEvidence(report, opts).state, mode === 'FULL' ? 'UNRESOLVED' : 'BLOCK')
+    Object.assign(report.checkedStreams[0], { status: 'INCOMPLETE', reason: 'TOOL_ERROR' })
+    assert.equal(validateEvidence(report, opts).state, 'BLOCK')
+    report.checkedStreams.shift()
+    assert.equal(validateEvidence(report, opts).state, 'BLOCK')
+  }
 })

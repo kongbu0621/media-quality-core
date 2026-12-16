@@ -1,6 +1,9 @@
 import { types } from 'node:util'
 import { check } from './check.js'
-import { decodedRange, dimension, hasContext, index, pairStreams, positive, record, seconds, text } from './evidence.js'
+import {
+  completedDecode, decodableStream, decodedRange, dimension, hasContext, index, pairStreams, positive,
+  record, seconds, text
+} from './evidence.js'
 import { hash, imageDisplayVersion, inspector, isHash, streamClock, toolBinding, type Inspection, type Stream } from './model.js'
 
 export const evidenceContract = 'MediaEvidence/v1'
@@ -142,17 +145,22 @@ function damageObserved(r: Inspection) {
   if (invalid || duplicate.size) return false
   let failed = false
   for (const [i, c] of checks) {
+    const stream = inventory.get(i)!
+    if (c.mode !== r.mode) return false
+    if (c.status === 'COMPLETE') {
+      if (!decodableStream(stream) || !completedDecode(stream, c)) return false
+      continue
+    }
     if (
-      c.mode !== r.mode || !index(c.frames) ||
-      (c.exitCode !== null && !index(c.exitCode)) ||
-      (c.frames === 0 ? c.range !== null : !decodedRange(c)) ||
-      !['COMPLETE', 'INCOMPLETE', 'INVALID'].includes(c.status) || !text(c.reason)
+      !index(c.frames) || (c.exitCode !== null && !index(c.exitCode)) ||
+      (c.frames === 0 ? c.range !== null : !decodedRange(c)) || !text(c.reason)
     ) return false
     if (c.status === 'INVALID') {
-      const stream = inventory.get(i)!
-      if (c.reason !== 'DECODE_ERROR' || !['video', 'audio'].includes(stream.kind)) return false
+      if (c.reason !== 'DECODE_ERROR' || !decodableStream(stream)) return false
       failed = true
-    }
+    } else if (
+      c.status !== 'INCOMPLETE' || ['EOF', 'PREFIX', 'METADATA_ONLY', 'DECODE_ERROR'].includes(c.reason)
+    ) return false
   }
   // v1 also accepts a report-level DECODE diagnostic.
   return r.reason === 'DECODE' || (r.reason === 'DECODE_ERROR' && failed)
