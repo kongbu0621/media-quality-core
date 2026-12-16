@@ -141,7 +141,7 @@ test('damage applies only to the inspected bytes under a current, consistent con
       r => r.mode = 'unknown', r => r.reason = 'FUTURE', r => r.reason = 'REQUEST_COVERED',
     ]) fails(item, edit)
   }
-  fails(broken, r => r.checkedStreams[0].index++)
+  assert.doesNotThrow(() => fails(broken, r => r.checkedStreams[0].index++))
   fails(broken, r => r.checkedStreams[0].status = 'COMPLETE')
   fails(broken, r => r.checkedStreams[0].reason = 'FUTURE')
   fails(header, r => r.inventoryComplete = true)
@@ -235,4 +235,57 @@ test('closed delivery fields, data objects and historical envelopes', () => {
   for (const value of [getter, proxy, undefined, null, true, 4, 'text', {}, [], [report], new Set()])
     assert.equal(validateEvidence(value, opts).state, 'UNRESOLVED')
   assert.equal(reads, 0)
+})
+
+test('an audio label cannot conceal an additional picture with its own geometry', () => {
+  const { report, opts } = mp4
+  const second = report.streamInventory[1]
+  assert.equal(second.kind, 'video')
+  for (const field of ['width', 'height', 'displayWidth', 'displayHeight', 'pixelAspect', 'geometryFrames']) {
+    const bad = structuredClone(report)
+    const row = bad.streamInventory[1]
+    row.kind = 'audio'
+    row.width = row.height = row.displayWidth = row.displayHeight = row.pixelAspect = null
+    delete row.geometryFrames
+    row[field] = second[field]
+    assert.equal(check(bad, { role: 'VIDEO', primary: 0, requireAudio: true }).state, 'UNRESOLVED', field)
+    assert.equal(validateEvidence(bad, opts).state, 'UNRESOLVED', field)
+  }
+  fails(mp4, r => {
+    r.streamInventory[1].kind = 'audio'
+    delete r.streamInventory[1].geometryFrames
+  })
+})
+
+test('a decode diagnostic cannot attribute damage to an ambiguous stream or contradictory row', async () => {
+  const bytes = readFileSync(join(dir, 'one.png'))
+  bytes[29] ^= 8
+  writeFileSync(join(dir, 'crc-error.png'), bytes)
+  const broken = await read('crc-error.png')
+  const { report, opts } = broken
+  assert.equal(report.reason, 'DECODE_ERROR')
+  assert.equal(validateEvidence(report, opts).state, 'BLOCK')
+  // Zero exit does not erase an explicit decoder error. A process stopped by
+  // a signal can also emit an error before its exit status becomes unavailable.
+  for (const exitCode of [0, null]) {
+    const observed = structuredClone(report)
+    observed.checkedStreams[0].exitCode = exitCode
+    assert.equal(validateEvidence(observed, opts).state, 'BLOCK')
+  }
+  for (const edit of [
+    r => r.streamInventory.push({ ...r.streamInventory[0], kind: 'audio' }),
+    r => r.checkedStreams.push({ ...png.report.checkedStreams[0] }),
+    r => r.checkedStreams.unshift({ ...png.report.checkedStreams[0] }),
+    r => delete r.checkedStreams[0].frames,
+    r => r.checkedStreams[0].frames = -1,
+    r => { r.checkedStreams[0].frames = -1; r.checkedStreams[0].range = png.report.checkedStreams[0].range },
+    r => r.checkedStreams[0].exitCode = {},
+    r => r.checkedStreams[0].exitCode = -1,
+    r => r.checkedStreams[0].range = { start: '0', end: '-1', timeBase: '1/25' },
+    r => r.streamInventory[0].kind = 'subtitle',
+    r => { r.checkedStreams[0].frames = 1; r.checkedStreams[0].range = { start: '2', end: '1', timeBase: '1/25' } },
+    r => { r.reason = 'DECODE'; r.checkedStreams = [{}] },
+    r => { r.reason = 'DECODE'; r.checkedStreams[0].status = 'CANCELLED' },
+    r => { r.reason = 'DECODE'; r.checkedStreams[0].index++ }
+  ]) fails(broken, edit, 'CONFLICTING_REPORT')
 })

@@ -1,6 +1,6 @@
 import { types } from 'node:util'
 import { check } from './check.js'
-import { dimension, hasContext, index, positive, record, seconds, text } from './evidence.js'
+import { decodedRange, dimension, hasContext, index, pairStreams, positive, record, seconds, text } from './evidence.js'
 import { hash, imageDisplayVersion, inspector, isHash, streamClock, toolBinding, type Inspection, type Stream } from './model.js'
 
 export const evidenceContract = 'MediaEvidence/v1'
@@ -136,14 +136,26 @@ function damageObserved(r: Inspection) {
   if (r.reason === 'PROBE_ERROR')
     return r.inventoryComplete === false && !r.streamInventory.length && !r.checkedStreams.length
   if (r.mode === 'PROBE' || r.inventoryComplete !== true || !r.checkedStreams.length) return false
+  // Damage may be known before every stream completes, but the row that
+  // witnessed it still needs a unique source and a coherent decode record.
+  const { inventory, checks, invalid, duplicate } = pairStreams(r.streamInventory, r.checkedStreams)
+  if (invalid || duplicate.size) return false
+  let failed = false
+  for (const [i, c] of checks) {
+    if (
+      c.mode !== r.mode || !index(c.frames) ||
+      (c.exitCode !== null && !index(c.exitCode)) ||
+      (c.frames === 0 ? c.range !== null : !decodedRange(c)) ||
+      !['COMPLETE', 'INCOMPLETE', 'INVALID'].includes(c.status) || !text(c.reason)
+    ) return false
+    if (c.status === 'INVALID') {
+      const stream = inventory.get(i)!
+      if (c.reason !== 'DECODE_ERROR' || !['video', 'audio'].includes(stream.kind)) return false
+      failed = true
+    }
+  }
   // v1 also accepts a report-level DECODE diagnostic.
-  if (r.reason === 'DECODE') return true
-  const failed = r.checkedStreams.find(c => c.status === 'INVALID')
-  return (
-    r.reason === 'DECODE_ERROR' && failed?.reason === r.reason &&
-    failed.mode === r.mode && index(failed.index) &&
-    r.streamInventory.some(s => s.index === failed.index)
-  )
+  return r.reason === 'DECODE' || (r.reason === 'DECODE_ERROR' && failed)
 }
 
 /**

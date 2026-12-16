@@ -1,6 +1,6 @@
 {
   "name": "@kongbu0621/media-quality-core",
-  "version": "0.1.0-alpha.3",
+  "version": "0.1.0-alpha.4",
   "type": "module",
   "files": [
     "dist/check.js",

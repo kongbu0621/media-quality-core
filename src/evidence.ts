@@ -17,15 +17,7 @@ export function hasContext(r: Inspection) {
   )
 }
 
-function decoded(stream: Stream, row: Coverage) {
-  if (
-    row.status !== 'COMPLETE' ||
-    row.mode !== 'FULL' ||
-    row.reason !== 'EOF' ||
-    row.exitCode !== 0 ||
-    !positive(row.frames)
-  )
-    return false
+export function decodedRange(row: Coverage) {
   const range = row.range
   const base = streamClock(range?.timeBase)
   if (
@@ -36,9 +28,24 @@ function decoded(stream: Stream, row: Coverage) {
     !/^-?\d{1,64}$/.test(range.end) ||
     !base
   )
-    return false
+    return null
   const span = BigInt(range.end) - BigInt(range.start)
-  if (span < 0n) return false
+  if (span < 0n) return null
+  return { span, base }
+}
+
+function decoded(stream: Stream, row: Coverage) {
+  if (
+    row.status !== 'COMPLETE' ||
+    row.mode !== 'FULL' ||
+    row.reason !== 'EOF' ||
+    row.exitCode !== 0 ||
+    !positive(row.frames)
+  )
+    return false
+  const range = decodedRange(row)
+  if (!range) return false
+  const { span, base } = range
   // FULL permits one final packet of slack. Inspection/v1 omits its
   // duration, but that packet cannot be longer than the entire range.
   // Attached stills may inherit the movie duration and do not span it.
@@ -69,7 +76,7 @@ function decoded(stream: Stream, row: Coverage) {
 
 // Pair exactly once by index. A second row, even a successful one, makes
 // coverage ambiguous. Report malformed sets without dropping diagnostics.
-export function coverage(streams: Stream[], rows: Coverage[], indices?: number[]) {
+export function pairStreams(streams: Stream[], rows: Coverage[]) {
   const inventory = new Map<number, Stream>()
   const checks = new Map<number, Coverage>()
   const duplicate = new Set<number>()
@@ -89,6 +96,11 @@ export function coverage(streams: Stream[], rows: Coverage[], indices?: number[]
     if (checks.has(row.index)) duplicate.add(row.index)
     checks.set(row.index, row)
   }
+  return { inventory, checks, duplicate, invalid }
+}
+
+export function coverage(streams: Stream[], rows: Coverage[], indices?: number[]) {
+  const { inventory, checks, duplicate, invalid } = pairStreams(streams, rows)
   const actual = [...inventory.keys()]
   const wanted = new Set(indices ?? actual)
   const extra = actual.filter((i) => !wanted.has(i))
@@ -96,7 +108,12 @@ export function coverage(streams: Stream[], rows: Coverage[], indices?: number[]
   const unknown: number[] = [],
     uncovered: number[] = []
   for (const [i, s] of inventory) {
-    if (!['audio', 'video'].includes(s.kind) || typeof s.attached !== 'boolean') unknown.push(i)
+    // An inconsistent kind cannot turn a second picture into proof of
+    // audio coverage. A historical audio row may omit picture fields.
+    const picture = s.width != null || s.height != null || s.displayWidth != null ||
+      s.displayHeight != null || s.pixelAspect != null || s.geometryFrames !== undefined
+    if (!['audio', 'video'].includes(s.kind) || typeof s.attached !== 'boolean' ||
+      (s.kind === 'audio' && picture)) unknown.push(i)
     const row = checks.get(i)
     if (!row || duplicate.has(i) || !decoded(s, row)) uncovered.push(i)
   }
