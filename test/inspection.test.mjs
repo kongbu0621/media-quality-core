@@ -275,6 +275,86 @@ test('completed scans and cache hits detach only their own abort listeners', asy
   }
   assert.equal(pool.stats().runs, 1)
 })
+
+// Simulate exhaustion of fs.rm's own retries. Remove the retained fixture
+// with the original function after restoring the Node builtins.
+async function cleanupFailure(run, failAt = 1) {
+  const remove = fs.promises.rm
+  let count = 0, retained, options
+  try {
+    fs.promises.rm = async (path, opts) => {
+      if (++count !== failAt) return remove(path, opts)
+      retained = path
+      options = opts
+      throw Object.assign(Error('EBUSY ' + path), { code: 'EBUSY' })
+    }
+    syncBuiltinESMExports()
+    const result = await run()
+    assert.ok(retained && existsSync(retained))
+    assert.ok(options.recursive && options.maxRetries > 0 && options.retryDelay > 0)
+    assert.ok(!JSON.stringify(result).includes('media-inspect-'))
+    return result
+  } finally {
+    fs.promises.rm = remove
+    syncBuiltinESMExports()
+    if (retained) await remove(retained, { recursive: true, force: true })
+  }
+}
+
+test('shared snapshot cleanup failure retains observations and never caches a success', async () => {
+  const pool = createInspector()
+  const results = await cleanupFailure(() => Promise.all([pool.inspect(ok), pool.inspect(ok)]))
+  for (const r of results) {
+    assert.equal(r.status, 'INCOMPLETE')
+    assert.equal(r.reason, 'SNAPSHOT_CLEANUP_FAILED')
+    assert.deepEqual(r.checkedStreams, fixture.checkedStreams)
+    assert.deepEqual(r.streamInventory, fixture.streamInventory)
+    assert.equal(check(r).state, 'UNRESOLVED')
+  }
+  assert.deepEqual(pool.stats(), { runs: 1, active: 0, cached: 0, subscribers: 0 })
+  assert.deepEqual(await pool.inspect(ok), fixture)
+  assert.equal(pool.stats().runs, 2)
+})
+
+test('cleanup of an unused snapshot affects only that follower or cache hit', async () => {
+  const pool = createInspector()
+  const results = await cleanupFailure(() => Promise.all([pool.inspect(ok), pool.inspect(ok)]), 2)
+  assert.deepEqual(results.find(r => r.status === 'COMPLETE'), fixture)
+  assert.equal(results.find(r => r.status === 'INCOMPLETE')?.reason, 'SNAPSHOT_CLEANUP_FAILED')
+  const hit = await cleanupFailure(() => pool.inspect(ok))
+  assert.equal(hit.status, 'INCOMPLETE')
+  assert.equal(hit.reason, 'SNAPSHOT_CLEANUP_FAILED')
+  assert.deepEqual(hit.checkedStreams, fixture.checkedStreams)
+  assert.deepEqual(await pool.inspect(ok), fixture)
+  assert.deepEqual(pool.stats(), { runs: 1, active: 0, cached: 1, subscribers: 0 })
+})
+
+test('snapshot cleanup failure preserves the original input or decoder failure', async () => {
+  const empty = file('empty-cleanup')
+  writeFileSync(empty, '')
+  for (const path of [empty, file('no-input'), broken]) {
+    const expected = await inspect(path)
+    assert.notEqual(expected.status, 'COMPLETE')
+    const result = await cleanupFailure(() => inspect(path))
+    assert.deepEqual(result, { ...expected, diagnostics: { snapshotCleanup: 'SNAPSHOT_CLEANUP_FAILED' } })
+  }
+})
+
+test('snapshot cleanup failure cannot replace cancellation or leave an active job', async () => {
+  const pool = createInspector()
+  const c = new AbortController()
+  const result = await cleanupFailure(async () => {
+    const pending = pool.inspect(ok, {}, c.signal)
+    await untilActive(pool)
+    c.abort()
+    return pending
+  })
+  assert.equal(result.status, 'CANCELLED')
+  assert.equal(result.reason, 'ABORTED')
+  assert.equal(result.diagnostics.snapshotCleanup, 'SNAPSHOT_CLEANUP_FAILED')
+  assert.deepEqual(pool.stats(), { runs: 1, active: 0, cached: 0, subscribers: 0 })
+})
+
 test('same path changed during scan invalidates the report', async () => {
   const path = file('change.mp4'),
     pool = createInspector()

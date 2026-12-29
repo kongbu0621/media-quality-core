@@ -173,6 +173,31 @@ async function analyze(
   }
 }
 
+// Keep both outcomes. A temporary file can still be busy after a tool
+// closes. Never expose a filesystem error (or its path) in a report.
+async function finishSnapshot(dir: string, work: Inspection | Promise<Inspection>): Promise<Inspection> {
+  let report: Inspection
+  let removed = true
+  try {
+    report = await work
+  } finally {
+    try {
+      await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    } catch {
+      removed = false
+    }
+  }
+  if (removed) return report
+  // A follower may be sharing this report with a successful subscriber or
+  // a cache entry. Keep the cleanup outcome local to the affected copy.
+  const reason = 'SNAPSHOT_CLEANUP_FAILED'
+  return {
+    ...report,
+    ...(report.status === 'COMPLETE' ? { status: 'INCOMPLETE' as const, reason } : {}),
+    diagnostics: { ...report.diagnostics, snapshotCleanup: reason },
+  }
+}
+
 interface Job {
   controller: AbortController
   subscribers: number
@@ -263,8 +288,8 @@ export function createInspector(maxEntries = 16) {
       const input = join(dir, 'snapshot')
       const { prefix, identity, stamp } = await readBytes(path, signal, input)
       Object.assign(base, identity)
-      if (signal.aborted) return cancelled()
-      if (!identity.byteLength) return { ...base, status: 'INVALID', reason: 'EMPTY_FILE' }
+      if (signal.aborted) return finishSnapshot(dir, cancelled())
+      if (!identity.byteLength) return finishSnapshot(dir, { ...base, status: 'INVALID', reason: 'EMPTY_FILE' })
       const probe = await version(binary.ffprobe, signal, timeout, 'ffprobe')
       const decoder = mode === 'PROBE' ? null : await version(binary.ffmpeg, signal, timeout, 'ffmpeg')
       // Fingerprint before sharing a job or using a cached result. VP8X
@@ -273,12 +298,13 @@ export function createInspector(maxEntries = 16) {
       const candidate =
         mode === 'FULL' && prefix.startsWith('RIFF') && ['WEBPVP8L', 'WEBPVP8X'].includes(prefix.slice(8))
       const magick = candidate ? await version(binary.magick, signal, timeout, 'magick') : null
-      if (signal.aborted) return cancelled()
+      if (signal.aborted) return finishSnapshot(dir, cancelled())
       base.tools = { ffprobe: probe?.version ?? null, ffmpeg: decoder?.version ?? null }
       if (magick) base.tools.magick = magick.version
       base.toolchainDigest = hash(candidate ? [probe, decoder, magick] : [probe, decoder])
       base.tools.binding = toolBinding(base)
-      if (!probe || (!decoder && mode !== 'PROBE')) return { ...base, reason: 'TOOL_UNAVAILABLE' }
+      if (!probe || (!decoder && mode !== 'PROBE'))
+        return finishSnapshot(dir, { ...base, reason: 'TOOL_UNAVAILABLE' })
       const key = hash([identity, base.configDigest, base.toolchainDigest])
       report = cache.get(key)
       if (!report) {
@@ -286,13 +312,12 @@ export function createInspector(maxEntries = 16) {
         if (!job) {
           runs++
           const controller = new AbortController()
-          const owned = dir
           const observed = structuredClone(base)
-          const result = analyze(input, observed, binary, streams, timeout, controller.signal).finally(
-            async () => {
+          const result = finishSnapshot(
+            dir,
+            analyze(input, observed, binary, streams, timeout, controller.signal).finally(() => {
               if (active.get(key)?.controller === controller) active.delete(key)
-              await rm(owned, { recursive: true, force: true })
-            }
+            })
           )
           dir = undefined
           job = { result, controller, observed, subscribers: 0 }
@@ -319,7 +344,7 @@ export function createInspector(maxEntries = 16) {
       // Dispose of a follower's or cache hit's unused copy before final
       // verification. Do not await cleanup between validation and delivery.
       if (dir) {
-        await rm(dir, { recursive: true, force: true })
+        report = await finishSnapshot(dir, report)
         dir = undefined
       }
       if (signal.aborted) return cancelled()
@@ -337,15 +362,14 @@ export function createInspector(maxEntries = 16) {
       }
       return structuredClone(report)
     } catch (error) {
-      return signal.aborted
+      const failed: Inspection = signal.aborted
         ? cancelled()
         : structuredClone({
             ...(report ?? base),
             status: 'INCOMPLETE',
             reason: error instanceof InputChanged ? 'INPUT_CHANGED' : 'READ_FAILED',
           })
-    } finally {
-      if (dir) await rm(dir, { recursive: true, force: true })
+      return dir ? finishSnapshot(dir, failed) : failed
     }
   }
   return {
