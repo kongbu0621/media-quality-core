@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { addAbortListener } from 'node:events'
 import { createReadStream, createWriteStream, type BigIntStats } from 'node:fs'
 import { lstat, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -299,16 +300,15 @@ export function createInspector(maxEntries = 16) {
         }
         const shared = job
         shared.subscribers++
-        let leave!: () => void
-        const abort = new Promise<Inspection>((resolve) => {
+        const abort = Promise.withResolvers<Inspection>()
+        const listener = addAbortListener(signal, () => {
           // A departing subscriber keeps only the facts observed so far.
-          leave = () => resolve(structuredClone(shared.observed))
-          signal.addEventListener('abort', leave, { once: true })
+          abort.resolve(structuredClone(shared.observed))
         })
         try {
-          report = await Promise.race([shared.result, abort])
+          report = await Promise.race([shared.result, abort.promise])
         } finally {
-          signal.removeEventListener('abort', leave)
+          listener[Symbol.dispose]()
           if (--shared.subscribers === 0 && signal.aborted) {
             if (active.get(key) === shared) active.delete(key)
             shared.controller.abort()

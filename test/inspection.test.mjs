@@ -4,6 +4,7 @@ import { crc32, deflateSync } from 'node:zlib'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { getEventListeners } from 'node:events'
 import childProcess, { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -262,6 +263,17 @@ test('last abort drains the child, retry is fresh', async () => {
   assert.equal((await pool.inspect(ok)).status, 'COMPLETE')
   assert.equal((await pool.inspect(ok, {}, c.signal)).status, 'CANCELLED')
 })
+test('completed scans and cache hits detach only their own abort listeners', async () => {
+  const pool = createInspector()
+  const { signal } = new AbortController()
+  const observer = () => {}
+  signal.addEventListener('abort', observer)
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await pool.inspect(ok, {}, signal)).status, 'COMPLETE')
+    assert.deepEqual(getEventListeners(signal, 'abort'), [observer])
+  }
+  assert.equal(pool.stats().runs, 1)
+})
 test('same path changed during scan invalidates the report', async () => {
   const path = file('change.mp4'),
     pool = createInspector()
@@ -514,6 +526,7 @@ else if (process.argv.includes('0:0')) {
     const pool = createInspector()
     const a = new AbortController(),
       b = new AbortController()
+    for (const c of [a, b]) c.signal.addEventListener('abort', e => e.stopImmediatePropagation())
     const first = pool.inspect(ok, { ffmpeg, timeoutMs: 8000 }, a.signal)
     const last = pool.inspect(ok, { ffmpeg, timeoutMs: 8000 }, b.signal)
     try {
@@ -525,6 +538,7 @@ else if (process.argv.includes('0:0')) {
       assert.equal(partial.status, 'CANCELLED')
       assert.equal(partial.checkedStreams.length, 1)
       assert.equal(partial.checkedStreams[0].status, 'INVALID')
+      assert.equal(pool.stats().subscribers, 1)
       partial.checkedStreams.length = 0
       b.abort()
       const stopped = await last
@@ -841,6 +855,29 @@ async function withStage(match, script, exercise) {
     syncBuiltinESMExports()
   }
 }
+
+test('stopping event propagation cannot delay cancellation of a version probe', async () => {
+  const marker = file('version-started')
+  const c = new AbortController()
+  c.signal.addEventListener('abort', e => e.stopImmediatePropagation())
+  await withStage(
+    (binary, args) => binary === 'ffprobe' && args.includes('-version'),
+    () => "require('node:fs').writeFileSync(" + JSON.stringify(marker) + ",''); setInterval(()=>{},1000)",
+    async () => {
+      const pending = inspect(ok, { mode: 'PROBE', timeoutMs: 8000 }, c.signal)
+      try {
+        for (let i = 0; i < 800 && !existsSync(marker); i++) await wait(5)
+        assert.ok(existsSync(marker))
+        c.abort()
+        const report = await Promise.race([pending, wait(2000, null, { ref: false })])
+        assert.equal(report?.status, 'CANCELLED')
+      } finally {
+        c.abort()
+        await pending
+      }
+    }
+  )
+})
 
 test('inconsistent cover decoder output cannot certify a single image', async () => {
   const name = 'decoder-output.jpg'

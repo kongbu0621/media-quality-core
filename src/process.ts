@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process'
+import { addAbortListener } from 'node:events'
 import { agreesWithAspect } from './orientation.js'
 import { displayRotation, inputFormats, setDisplay, type Coverage, type Mode, type Stream } from './model.js'
 
@@ -22,8 +23,8 @@ export async function run(
     child.kill('SIGKILL')
   }
   const timer = setTimeout(() => stop('TIMEOUT'), timeout)
-  const abort = () => stop('ABORTED')
-  signal.addEventListener('abort', abort, { once: true })
+  // Another observer of a caller-owned signal may stop event propagation.
+  const listener = addAbortListener(signal, () => stop('ABORTED'))
   child.once('error', () => {
     failure ||= 'TOOL_UNAVAILABLE'
   })
@@ -53,7 +54,7 @@ export async function run(
     return { out, error, progress, failure, code }
   } finally {
     clearTimeout(timer)
-    signal.removeEventListener('abort', abort)
+    listener[Symbol.dispose]()
   }
 }
 
