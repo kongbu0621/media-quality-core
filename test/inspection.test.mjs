@@ -11,6 +11,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setTimeout as wait } from 'node:timers/promises'
 import { createInspector, inspect, check } from '../dist/index.js'
+import { DecoderProgress } from '../dist/process.js'
 
 const dir = mkdtempSync(join(tmpdir(), '验片 test '))
 after(() => rmSync(dir, { recursive: true, force: true }))
@@ -1814,7 +1815,7 @@ test('unsupported cover classification is independent of the temporary directory
 async function controlledCover(name, cases) {
   const path = file(name)
   writeFileSync(path, still(name + '.jpg', 'mjpeg'))
-  const pool = createInspector()
+  let pool = createInspector()
   let script
   await withStage(
     (binary, args) => binary === 'ffmpeg' && args.includes('framecrc'),
@@ -1829,8 +1830,14 @@ async function controlledCover(name, cases) {
         const r = await pool.inspect(path)
         assert.equal(r.checkedStreams[0].frames, 1)
         assert.equal(r.reason, reason)
-        assert.notEqual(check(r, coverOptions).state, 'ALLOW')
-        assert.equal(pool.stats().cached, 0)
+        if (reason === 'REQUEST_COVERED') {
+          assert.equal(check(r, coverOptions).state, 'ALLOW')
+          assert.equal(pool.stats().cached, 1)
+          pool = createInspector()
+        } else {
+          assert.notEqual(check(r, coverOptions).state, 'ALLOW')
+          assert.equal(pool.stats().cached, 0)
+        }
       }
     }
   )
@@ -1849,7 +1856,33 @@ test('a stale end marker cannot certify a later unfinished decode', async () => 
   await controlledCover('unfinished', [
     ['', 'progress=end\nframe=2\nprogress=continue\n', 'NO_END_EVIDENCE'],
     ['', 'progress=end\r\nframe=2', 'NO_END_EVIDENCE'],
+    // A 4096-character tail would incorrectly drop the prefix of this line.
+    ['', 'progress=end\ncopyprogress=end' + ' '.repeat(4084), 'NO_END_EVIDENCE'],
+    ['', 'progress=end\r\n' + ' '.repeat(16384), 'REQUEST_COVERED'],
   ])
+})
+
+test('only complete end markers on real line boundaries survive arbitrary progress splits', () => {
+  for (const [text, expected] of [
+    ['progress=end', true],
+    ['frame=2\r\nprogress=end\r\n\t \n', true],
+    ['progress=end\nprogress=continue\nprogress=end  ', true],
+    ['progress=continue\nprogress=en', false],
+    ['progress=end\n copyprogress=end', false],
+    ['progress=end\nprogress=endx', false],
+    ['progress=end\nprogress=continue', false],
+    ['progress=\nend', false],
+  ]) {
+    for (let split = 0; split <= text.length; split++) {
+      const progress = new DecoderProgress()
+      progress.write(text.slice(0, split))
+      progress.write(text.slice(split))
+      assert.equal(progress.ended, expected, JSON.stringify({ text, split }))
+    }
+    const progress = new DecoderProgress()
+    for (const ch of text) progress.write(ch)
+    assert.equal(progress.ended, expected)
+  }
 })
 
 const exifRotate = Buffer.from('49492a0008000000010012010300010000000600000000000000', 'hex')
