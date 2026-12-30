@@ -48,6 +48,7 @@
     "node": ">=24"
   },
   "scripts": {
+    "test:capacity": "npm run build && node test/capacity.mjs",
     "build": "tsc -p tsconfig.json",
     "test": "npm run build && node --test test/*.test.mjs",
     "test:pack": "npm run build && node test/pack.mjs",
