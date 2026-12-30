@@ -24,7 +24,7 @@ async function read(name, mode = 'FULL') {
   const bytes = readFileSync(file)
   const expected = { sha256: createHash('sha256').update(bytes).digest('hex'), byteLength: bytes.length }
   const report = await inspect(file, { mode })
-  const opts = { role: name.endsWith('mp4') ? 'VIDEO' : 'COVER', primary: 0, expected }
+  const opts = { role: /\.(mp4|mkv)$/.test(name) ? 'VIDEO' : 'COVER', primary: 0, expected }
   return { report, opts }
 }
 
@@ -32,6 +32,45 @@ const png = await fixture('one.png', '-frames:v', '1', '-threads', '1')
 const jpeg = await fixture('two.jpg', '-frames:v', '1')
 const webp = await fixture('three.webp', '-frames:v', '1', '-c:v', 'libwebp', '-lossless', '1')
 const mp4 = await fixture('tracks.mp4', '-map', '0:v', '-map', '0:v', '-c:v', 'mpeg4')
+
+test('Matroska rotation tags keep their meaning across casing, history and display limits', async () => {
+  const name = 'tagged.mkv'
+  const { report, opts } = await fixture(name, '-c:v', 'mpeg4', '-metadata:s:v:0', 'ROTATE=90', '-write_crc32', '0')
+  const bytes = readFileSync(join(dir, name))
+  const position = bytes.indexOf('ROTATE')
+  assert.ok(position >= 0)
+  for (const key of ['ROTATE', 'rotate', 'Rotate']) {
+    bytes.write(key, position)
+    writeFileSync(join(dir, name), bytes)
+    const item = await read(name)
+    const row = item.report.streamInventory[0]
+    assert.deepEqual([row.rotation, row.displayWidth, row.displayHeight], [90, 48, 64], key)
+    assert.equal(item.report.videoDisplayVersion, 1)
+    assert.equal(check(item.report, { ...item.opts, geometry: 'DISPLAY', maxHeight: 48 }).state, 'BLOCK')
+    assert.equal(check(item.report, { ...item.opts, geometry: 'ENCODED', maxHeight: 48 }).state, 'ALLOW')
+    assert.equal(validateEvidence(item.report, item.opts).state, 'ALLOW')
+  }
+  const plain = await fixture('untagged.mkv', '-c:v', 'mpeg4')
+  const first = plain.report.streamInventory[0]
+  assert.deepEqual([first.rotation, first.displayWidth, first.displayHeight], [0, 64, 48])
+  assert.equal(validateEvidence(plain.report, plain.opts).state, 'ALLOW')
+  for (const format of ['matroska', 'webm', 'matroska,webm']) {
+    const old = structuredClone(report)
+    old.format = format
+    delete old.videoDisplayVersion
+    assert.ok(isEvidenceEnvelope(old))
+    const problem = { path: 'videoDisplayVersion', code: 'FRAME_GEOMETRY_RECHECK_REQUIRED', state: 'UNRESOLVED' }
+    assert.deepEqual(validateEvidence(old, opts).issues[0], problem)
+    assert.deepEqual(check(old, { ...opts, geometry: 'DISPLAY', maxHeight: 48 }).issues[0], problem)
+    assert.equal(check(old, { ...opts, geometry: 'ENCODED', maxHeight: 48 }).state, 'ALLOW')
+    for (const version of [0, 2, '1', null])
+      assert.deepEqual(validateEvidence({ ...old, videoDisplayVersion: version }, opts).issues[0], problem)
+  }
+  for (const item of [mp4, png, jpeg, webp]) {
+    assert.equal(item.report.videoDisplayVersion, undefined)
+    fails(item, r => r.videoDisplayVersion = 1, 'CONFLICTING_REPORT')
+  }
+})
 
 function fails({ report, opts }, mutate, code) {
   const input = structuredClone(report)

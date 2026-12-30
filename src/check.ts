@@ -1,4 +1,4 @@
-import { imageDisplayVersion, imageSpec, isHash, videoSpec } from './model.js'
+import { imageDisplayVersion, imageSpec, isHash, videoDisplayVersion, videoSpec } from './model.js'
 import type { Inspection } from './model.js'
 import { coverage, dimension, fraction, hasContext, index, positive, record, seconds, text } from './evidence.js'
 
@@ -102,6 +102,8 @@ export function check(r: Inspection, c: Constraints = {}) {
     const video = streams.filter((s) => s?.kind === 'video' && s.attached === false)
     const spec = imageSpec(r.format)
     const container = videoSpec(r.format)
+    if (r.videoDisplayVersion !== undefined && videoDisplayVersion(r.format) === undefined)
+      issue('videoDisplayVersion', 'CONFLICTING_REPORT')
     if (spec?.codec !== 'webp' && r.webpLosslessPayload !== undefined) issue('format', 'CONFLICTING_REPORT')
     if (container?.integrity !== 'AVI_RIFF' && streams.some((s) => s?.aviTimingSlots !== undefined))
       issue('streamInventory', 'CONFLICTING_REPORT')
@@ -163,11 +165,15 @@ export function check(r: Inspection, c: Constraints = {}) {
       primary &&
       videoSpec(r.format) &&
       primary.geometryFrames !== rows.find((row) => row.index === primary.index)?.frames
+    const staleDisplay =
+      primary && c.geometry === 'DISPLAY' && r.videoDisplayVersion !== videoDisplayVersion(r.format)
+    if (staleDisplay && (c.maxWidth !== undefined || c.maxHeight !== undefined))
+      issue('videoDisplayVersion', 'FRAME_GEOMETRY_RECHECK_REQUIRED')
     for (const [key, limit] of [
       ['Width', c.maxWidth],
       ['Height', c.maxHeight],
     ] as const) {
-      if (limit === undefined) continue
+      if (limit === undefined || staleDisplay) continue
       if (needsRecheck) {
         issue(key, 'FRAME_GEOMETRY_RECHECK_REQUIRED')
         continue

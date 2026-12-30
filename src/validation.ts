@@ -3,7 +3,7 @@ import { check } from './check.js'
 import {
   decodeOutcome, dimension, hasContext, imagePixelAspect, index, pairStreams, positive, record, seconds, text
 } from './evidence.js'
-import { hash, imageDisplayVersion, inspector, isHash, streamClock, toolBinding, type Inspection, type Stream } from './model.js'
+import { hash, imageDisplayVersion, inspector, isHash, streamClock, toolBinding, videoDisplayVersion, type Inspection, type Stream } from './model.js'
 
 export { imagePixelAspect }
 export const evidenceContract = 'MediaEvidence/v1'
@@ -64,7 +64,7 @@ function known(r: Inspection) {
     only(r,
       'schema inspector status reason inputSha256 byteLength configDigest toolchainDigest tools mode ' +
       'sampleMs inventoryComplete streamInventory checkedStreams containerDuration format imageIntegrity ' +
-      'imageCheckVersion imageAspectChecked imageDisplayVersion webpLosslessPayload containerIntegrity ' +
+      'imageCheckVersion imageAspectChecked imageDisplayVersion videoDisplayVersion webpLosslessPayload containerIntegrity ' +
       'audioSignal diagnostics'
     ) &&
     (r.tools === undefined || only(r.tools, 'ffprobe ffmpeg magick binding')) &&
@@ -125,6 +125,7 @@ const recheck = new Map([
   ['imageIntegrity', 'IMAGE_RECHECK_REQUIRED'],
   ['imageAspectChecked', 'IMAGE_ASPECT_RECHECK_REQUIRED'],
   ['imageDisplayVersion', 'IMAGE_DISPLAY_RECHECK_REQUIRED'],
+  ['videoDisplayVersion', 'FRAME_GEOMETRY_RECHECK_REQUIRED'],
   ['geometryFrames', 'FRAME_GEOMETRY_RECHECK_REQUIRED'],
   ['displayTransformVerified', 'DISPLAY_CONFLICT'],
 ])
@@ -192,6 +193,8 @@ export function validateEvidence(report: unknown, opts: EvidenceRequest): Eviden
     return { state: result.state, issues: result.issues }
   }
 
+  if (role === 'VIDEO' && r.videoDisplayVersion !== videoDisplayVersion(r.format))
+    return unresolved('videoDisplayVersion', 'FRAME_GEOMETRY_RECHECK_REQUIRED')
   if (role === 'COVER') {
     if (r.imageAspectChecked !== true) return unresolved('imageAspectChecked', 'IMAGE_ASPECT_RECHECK_REQUIRED')
     if (r.imageDisplayVersion !== imageDisplayVersion)

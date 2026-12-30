@@ -1000,6 +1000,34 @@ test('older display measurements need rechecking only for display constraints', 
   assert.equal(check(legacy).state, 'ALLOW')
 })
 
+test('ambiguous Matroska rotation tags cannot establish a display axis', async () => {
+  const path = make('angle.mkv', '-i', ok, '-an', '-c:v', 'copy')
+  const probe = JSON.parse(
+    execFileSync('ffprobe', ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', path])
+  )
+  const matrix = JSON.parse(
+    execFileSync('ffprobe', ['-v', 'error', '-show_streams', '-of', 'json', rotated])
+  ).streams[0].side_data_list
+  await withStage(
+    (binary, args) => binary === 'ffprobe' && args.includes('json'),
+    () => 'console.log(' + JSON.stringify(JSON.stringify(probe)) + ')',
+    async () => {
+      for (const [tags, transforms] of [
+        [{ ROTATE: '45' }], [{ Rotate: '' }], [{ rotate: '90', ROTATE: '0' }], [{ ROTATE: '0' }, matrix]
+      ]) {
+        probe.streams[0].tags = tags
+        probe.streams[0].side_data_list = transforms
+        const report = await inspect(path)
+        assert.equal(report.status, 'COMPLETE')
+        const row = report.streamInventory[0]
+        assert.deepEqual([row.rotation, row.displayWidth, row.displayHeight], [null, null, null])
+        assert.equal(check(report, { primary: 0, geometry: 'DISPLAY', maxHeight: 240 }).state, 'UNRESOLVED')
+        assert.equal(check(report, { primary: 0, geometry: 'ENCODED', maxHeight: 240 }).state, 'ALLOW')
+      }
+    }
+  )
+})
+
 test('video limits need matching frame geometry evidence on the chosen stream', async () => {
   const r = JSON.parse(JSON.stringify(await inspect(extra)))
   const by = (primary, geometry) => check(r, { primary, geometry, maxWidth: 160 })

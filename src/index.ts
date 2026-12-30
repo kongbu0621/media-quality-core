@@ -14,9 +14,10 @@ import {
   imageCheckVersions,
   imageDisplayVersion,
   isHash,
-  stream,
+  streamInventory,
   setDisplay,
   videos,
+  videoDisplayVersion,
   videoSpec,
 } from './model.js'
 import { containerBoundary } from './container.js'
@@ -113,7 +114,14 @@ async function analyze(
     if (!Array.isArray(data.streams) || !data.streams.length) throw Error('NO_STREAMS')
     report.format = data.format?.format_name ?? null
     report.containerDuration = decimal(data.format?.duration)
-    report.streamInventory = data.streams.map(stream)
+    // Only the probe identifies the demuxer. Bind its display policy
+    // without changing existing reports for unrelated formats.
+    const displayVersion = videoDisplayVersion(report.format)
+    if (displayVersion !== undefined) {
+      report.configDigest = hash([report.configDigest, { videoDisplayVersion: displayVersion }])
+      report.tools.binding = toolBinding(report)
+    }
+    report.streamInventory = streamInventory(data.streams, displayVersion !== undefined)
     const spec = imageSpec(report.format)
     const image = spec && report.streamInventory.length === 1 ? report.streamInventory[0] : undefined
     const geometry = imageGeometry(image?.rotation ?? null)
@@ -168,6 +176,7 @@ async function analyze(
       report.imageIntegrity = spec.integrity
       report.imageCheckVersion = spec.version
     }
+    if (video && displayVersion !== undefined) report.videoDisplayVersion = displayVersion
     return { ...report, status: 'COMPLETE' as const, reason: 'REQUEST_COVERED' }
   } catch {
     return { ...report, reason: 'INSPECTION_FAILED' }

@@ -1,12 +1,18 @@
 # media-quality-core · 架构
 
-**媒体事实与完整性检测**　｜　0.1.0-alpha.14
+**媒体事实与完整性检测**　｜　0.1.0-alpha.15
 
 `inspect(input, options, signal)` 从受控本地文件读取字节，输出 Inspection。ffprobe 提取编码、容器、时长、显示方向、像素宽高比、音轨与图片属性。FFmpeg 另行解码所选流，显式指定流索引，不能只检查默认流。输出记录时间范围、所测流、工具版本、退出结果和未覆盖范围。
 
 `check(report, genericConstraints)` 支持调用方明确传入的必要流、通用尺寸与时长要求，逐字段返回结果。无音轨是事实，是否阻断取决于要求。平台名和平台专属阈值不出现在实现中。
 
 缓存由调用者按字节摘要、检测配置、工具版本管理。检测期间文件变化则报告失效。输出不带用户绝对路径。子进程禁用交互，限制输入为本地受控资源，超时或取消后关闭并等待退出。
+
+## Matroska 和 WebM 的方向证据
+
+`videoSpec` 按探测器返回的容器别名选择策略。`rotate` 必须是 90° 的整数倍，允许全零的小数部分。先将角度归一到 0–359° 再比较。无标签时沿用矩阵或默认方向。冲突时方向与显示尺寸均为空，编码测量仍可用。
+
+探测到这组容器后把策略版本计入 `configDigest` 并更新 `tools.binding`。成功完成 `FULL` 后才记录 `videoDisplayVersion: 1`。旧报告可读取，`check` 仍可单独检查编码尺寸。显示限额检查和正式 `validateEvidence` 对缺失或过期的版本返回 `UNRESOLVED`，问题落在 `videoDisplayVersion`，代码为 `FRAME_GEOMETRY_RECHECK_REQUIRED`。
 
 ## 取消与工具进程的生命周期
 

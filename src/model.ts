@@ -80,6 +80,8 @@ export interface Inspection {
   imageAspectChecked?: true
   /** Orientation policy used for DISPLAY measurements only. */
   imageDisplayVersion?: number
+  /** FULL rotation tag policy for Matroska and WebM streams. */
+  videoDisplayVersion?: number
   /** Which WebP data required a second lossless decoder, if any. */
   webpLosslessPayload?: 'ALPH' | 'VP8L' | 'NONE'
   /** Present on FULL inspections of containers with explicit outer lengths. */
@@ -127,6 +129,10 @@ export function videoSpec(format: string | null) {
   return videos.find((group) => aliases.every((v) => group.aliases.includes(v)))
 }
 
+export function videoDisplayVersion(format: string | null) {
+  return videoSpec(format)?.aliases.includes('matroska') ? 1 : undefined
+}
+
 export const streamClock = (base: unknown) =>
   typeof base === 'string' ? /^([1-9]\d{0,15})\/([1-9]\d{0,15})$/.exec(base) : null
 
@@ -170,17 +176,36 @@ type ProbeStream = {
   duration_ts?: unknown
   nb_frames?: unknown
 }
+// ffprobe selects Matroska tags without regard to case but preserves the
+// spelling in JSON. Conflicting entries cannot establish a display axis.
+function rotationTag(tags: ProbeStream['tags']) {
+  let angle: number | undefined
+  for (const [key, value] of Object.entries(tags ?? {})) {
+    if (key.toLowerCase() !== 'rotate') continue
+    if (typeof value !== 'string' || !/^[+-]?\d+(?:\.0+)?$/.test(value.trim())) return null
+    const n = Number(value)
+    if (!Number.isSafeInteger(n) || n % 90 !== 0) return null
+    const normalized = ((n % 360) + 360) % 360
+    if (angle !== undefined && angle !== normalized) return null
+    angle = normalized
+  }
+  return angle
+}
+
 // ffprobe can round a non-orthogonal rotation to an integer. Confirm the
 // actual transform before using it to compute exact display dimensions.
 // The two translation entries do not change the size of the picture.
-export function displayRotation(row: ProbeStream) {
+export function displayRotation(row: ProbeStream, verifyTags = false) {
   const transforms =
     row.side_data_list?.filter((s) => s.rotation !== undefined || s.displaymatrix !== undefined) ?? []
   if (transforms.length > 1) return null
   const transform = transforms[0]
-  const angle = transform ? transform.rotation : Number(row.tags?.rotate ?? 0)
+  const tag = verifyTags ? rotationTag(row.tags) : undefined
+  if (tag === null) return null
+  const angle = transform ? transform.rotation : tag ?? Number(row.tags?.rotate ?? 0)
   if (angle === undefined || !Number.isInteger(angle) || angle % 90 !== 0) return null
   const rotation = ((angle % 360) + 360) % 360
+  if (tag !== undefined && tag !== rotation) return null
   if (!transform) return rotation
   const matrix = transform.displaymatrix
   if (typeof matrix !== 'string') return null
@@ -209,11 +234,15 @@ export function setDisplay(row: Stream, rotation: number | null) {
   row.displayHeight = known ? (swap ? row.width : row.height) : null
 }
 
-export function stream(row: ProbeStream): Stream {
+export function streamInventory(rows: ProbeStream[], verifyTags: boolean) {
+  return rows.map((row) => stream(row, verifyTags))
+}
+
+function stream(row: ProbeStream, verifyTags: boolean): Stream {
   if (!Number.isSafeInteger(row.index) || row.index < 0) throw Error('BAD_INDEX')
   const width = size(row.width),
     height = size(row.height)
-  const rotation = displayRotation(row)
+  const rotation = displayRotation(row, verifyTags && row.codec_type === 'video')
   const pixelAspect = row.sample_aspect_ratio ?? null
   const kind =
     row.codec_type && ['video', 'audio', 'subtitle', 'attachment', 'data'].includes(row.codec_type)
