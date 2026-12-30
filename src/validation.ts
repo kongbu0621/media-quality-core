@@ -151,7 +151,7 @@ function damageObserved(r: Inspection) {
     if (c.mode !== r.mode) return false
     const outcome = decodeOutcome(stream, c, r)
     if (!outcome || (stream.geometryFrames !== undefined && stream.geometryFrames !== c.frames)) return false
-    if (outcome !== 'UNSUPPORTED') attempted = true
+    if (outcome !== 'NOT_STARTED') attempted = true
     if (outcome === 'INVALID') failed = true
   }
   // A legacy report-level DECODE still needs an attempted decode.

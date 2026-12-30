@@ -409,6 +409,31 @@ test('missing terminal evidence on a sibling requires a zero exit in both decode
   }
 })
 
+test('an unavailable decoder cannot produce frames, an exit code or a damage observation', async () => {
+  for (const mode of ['FULL', 'SAMPLE']) {
+    const item = await read('tracks.mp4', mode)
+    const { report, opts } = item
+    delete report.containerIntegrity
+    for (const stream of report.streamInventory) delete stream.geometryFrames
+    for (const row of report.checkedStreams)
+      Object.assign(row, { status: 'INCOMPLETE', reason: 'TOOL_UNAVAILABLE', exitCode: null, frames: 0, range: null })
+    report.status = 'INVALID'
+    fails(item, r => { r.reason = 'DECODE' }, 'CONFLICTING_REPORT')
+
+    // An independent decoder can still have observed damage on another track.
+    Object.assign(report.checkedStreams[1], { status: 'INVALID', reason: 'DECODE_ERROR', exitCode: 1 })
+    for (const reason of ['DECODE', 'DECODE_ERROR']) {
+      report.reason = reason
+      assert.equal(validateEvidence(report, opts).state, 'BLOCK')
+      fails(item, r => { r.streamInventory[0].geometryFrames = 0 }, 'CONFLICTING_REPORT')
+      for (const change of [
+        { exitCode: 0 }, { exitCode: 1 },
+        { frames: 1, range: { start: '0', end: '1', timeBase: '1/25' } }
+      ]) fails(item, r => Object.assign(r.checkedStreams[0], change), 'CONFLICTING_REPORT')
+    }
+  }
+})
+
 test('a failed track permits partial coverage but completed siblings must match their decode mode', async () => {
   for (const mode of ['FULL', 'SAMPLE']) {
     const item = await read('tracks.mp4', mode)

@@ -85,11 +85,9 @@ function completedDecode(stream: Stream, row: Coverage) {
 }
 
 // Interpret each attempted decode independently of the overall result.
-// Unsupported tracks were inventoried but never passed to the decoder.
+// Unsupported tracks and failed starts have no decoder observations.
 // Only a FULL decode can reach the post-decode checks in process.decode.
-const interrupted = new Set([
-  'TOOL_UNAVAILABLE', 'TIMEOUT', 'OUTPUT_LIMIT', 'PIPE_ERROR', 'TOOL_ERROR',
-])
+const interrupted = new Set(['TIMEOUT', 'OUTPUT_LIMIT', 'PIPE_ERROR', 'TOOL_ERROR'])
 
 // Check the specific shortfall claimed by the producer. The last packet
 // duration is not on the wire, so only reject an impossible SHORT_DECODE.
@@ -113,12 +111,15 @@ function fullFailure(stream: Stream, row: Coverage, report: Inspection) {
 
 export function decodeOutcome(stream: Stream, row: Coverage, report: Inspection) {
   if (row.mode !== 'FULL' && row.mode !== 'SAMPLE') return null
+  const notStarted =
+    row.status === 'INCOMPLETE' && row.frames === 0 && row.range === null &&
+    row.exitCode === null && stream.geometryFrames === undefined
   if (!decodableStream(stream)) {
     return ['subtitle', 'attachment', 'data', 'unknown'].includes(stream.kind) &&
-      typeof stream.attached === 'boolean' && row.status === 'INCOMPLETE' &&
-      row.reason === 'UNSUPPORTED_STREAM' && row.frames === 0 && row.range === null && row.exitCode === null
-      ? 'UNSUPPORTED' : null
+      typeof stream.attached === 'boolean' && row.reason === 'UNSUPPORTED_STREAM' && notStarted
+      ? 'NOT_STARTED' : null
   }
+  if (row.reason === 'TOOL_UNAVAILABLE') return notStarted ? 'NOT_STARTED' : null
   if (row.status === 'COMPLETE') return completedDecode(stream, row) ? 'COMPLETE' : null
   if (
     !index(row.frames) || (row.exitCode !== null && !index(row.exitCode)) ||
