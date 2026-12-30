@@ -1,6 +1,6 @@
 import { imageDisplayVersion, imageSpec, isHash, videoDisplayVersion, videoSpec } from './model.js'
 import type { Inspection } from './model.js'
-import { coverage, dimension, fraction, hasContext, index, positive, record, seconds, text } from './evidence.js'
+import { coverage, decodeOutcome, dimension, fraction, hasContext, index, pairStreams, positive, record, seconds, text } from './evidence.js'
 
 export interface Constraints {
   expected?: { sha256: string; byteLength: number }
@@ -48,6 +48,35 @@ function bindingError(r: Inspection, c: Constraints) {
   return r.byteLength === expected.byteLength ? null : 'byteLength'
 }
 
+// Damage can be observed before full coverage. A failed probe has no
+// inventory; a per-stream decoder failure must identify the affected row.
+function damageObserved(r: Inspection) {
+  if (
+    !Array.isArray(r.streamInventory) || !Array.isArray(r.checkedStreams) ||
+    !['PROBE', 'SAMPLE', 'FULL'].includes(r.mode) ||
+    (r.mode === 'SAMPLE' ? !positive(r.sampleMs) : r.sampleMs !== null)
+  ) return false
+  if (r.reason === 'PROBE_ERROR')
+    return r.inventoryComplete === false && !r.streamInventory.length && !r.checkedStreams.length
+  if (r.mode === 'PROBE' || r.inventoryComplete !== true || !r.checkedStreams.length) return false
+  // Damage may be known before every stream completes, but the row that
+  // witnessed it still needs a unique source and a coherent decode record.
+  const { inventory, checks, invalid, duplicate } = pairStreams(r.streamInventory, r.checkedStreams)
+  if (invalid || duplicate.size) return false
+  let attempted = false
+  let failed = false
+  for (const [i, c] of checks) {
+    const stream = inventory.get(i)!
+    if (c.mode !== r.mode) return false
+    const outcome = decodeOutcome(stream, c, r)
+    if (!outcome || (stream.geometryFrames !== undefined && stream.geometryFrames !== c.frames)) return false
+    if (outcome !== 'NOT_STARTED') attempted = true
+    if (outcome === 'INVALID') failed = true
+  }
+  // A legacy report-level DECODE still needs an attempted decode.
+  return r.reason === 'DECODE' ? attempted : r.reason === 'DECODE_ERROR' && failed
+}
+
 export function check(r: Inspection, c: Constraints = {}) {
   const issues: { path: string; code: string; state: 'BLOCK' | 'UNRESOLVED' }[] = []
   function issue(path: string, code: string, block = false) {
@@ -81,6 +110,10 @@ export function check(r: Inspection, c: Constraints = {}) {
   // still matches the snapshot. Preserve its observations as diagnostics.
   const usable =
     !binding && r.status !== 'CANCELLED' && !['ABORTED', 'INPUT_CHANGED', 'READ_FAILED'].includes(r.reason)
+  if (usable && r.status === 'INVALID' && !damageObserved(r)) {
+    issue('reason', 'CONFLICTING_REPORT')
+    return { state: 'UNRESOLVED', issues, extra, unknown, missing, uncovered } as const
+  }
   if (r?.status !== 'COMPLETE' || r.mode !== 'FULL' || r.inventoryComplete !== true)
     issue(
       'status',

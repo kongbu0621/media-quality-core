@@ -1,7 +1,7 @@
 import { types } from 'node:util'
 import { check } from './check.js'
 import {
-  decodeOutcome, dimension, hasContext, imagePixelAspect, index, pairStreams, positive, record, seconds, text
+  dimension, hasContext, imagePixelAspect, index, positive, record, seconds, text
 } from './evidence.js'
 import { hash, imageDisplayVersion, inspector, isHash, streamClock, toolBinding, videoDisplayVersion, type Inspection, type Stream } from './model.js'
 
@@ -130,34 +130,6 @@ const recheck = new Map([
   ['displayTransformVerified', 'DISPLAY_CONFLICT'],
 ])
 
-// Damage can be observed before full coverage. A failed probe has no
-// inventory; a per-stream decoder failure must identify the affected row.
-function damageObserved(r: Inspection) {
-  if (
-    r.status !== 'INVALID' || !['PROBE', 'SAMPLE', 'FULL'].includes(r.mode) ||
-    (r.mode === 'SAMPLE' ? !positive(r.sampleMs) : r.sampleMs !== null)
-  ) return false
-  if (r.reason === 'PROBE_ERROR')
-    return r.inventoryComplete === false && !r.streamInventory.length && !r.checkedStreams.length
-  if (r.mode === 'PROBE' || r.inventoryComplete !== true || !r.checkedStreams.length) return false
-  // Damage may be known before every stream completes, but the row that
-  // witnessed it still needs a unique source and a coherent decode record.
-  const { inventory, checks, invalid, duplicate } = pairStreams(r.streamInventory, r.checkedStreams)
-  if (invalid || duplicate.size) return false
-  let attempted = false
-  let failed = false
-  for (const [i, c] of checks) {
-    const stream = inventory.get(i)!
-    if (c.mode !== r.mode) return false
-    const outcome = decodeOutcome(stream, c, r)
-    if (!outcome || (stream.geometryFrames !== undefined && stream.geometryFrames !== c.frames)) return false
-    if (outcome !== 'NOT_STARTED') attempted = true
-    if (outcome === 'INVALID') failed = true
-  }
-  // A legacy report-level DECODE still needs an attempted decode.
-  return r.reason === 'DECODE' ? attempted : r.reason === 'DECODE_ERROR' && failed
-}
-
 /**
  * Check an independently bound, trusted Inspection/v1 before consuming
  * delivery facts. Pure and synchronous. No file access or decoder invocation.
@@ -178,7 +150,10 @@ export function validateEvidence(report: unknown, opts: EvidenceRequest): Eviden
   const r = report as Inspection
   if (!known(r)) return unresolved('report', 'UNKNOWN_FIELD')
   const result = check(r, { role, primary, expected })
-  if (result.state === 'UNRESOLVED') return { state: result.state, issues: result.issues }
+  // Preserve binding and tool diagnostics before reporting a conflicting
+  // damage label. Other unresolved results never supply delivery facts.
+  if (result.state === 'UNRESOLVED' && result.issues[0]?.path !== 'reason')
+    return { state: result.state, issues: result.issues }
   if (r.inspector !== inspector) return unresolved('inspector', 'INSPECTOR_RECHECK_REQUIRED')
   if (r.audioSignal !== 'UNKNOWN' || (r.containerDuration !== null && !seconds(r.containerDuration)))
     return unresolved('report', 'CONFLICTING_REPORT')
@@ -188,10 +163,7 @@ export function validateEvidence(report: unknown, opts: EvidenceRequest): Eviden
       return unresolved(key, 'CONTEXT_MISMATCH')
   }
   if (r.tools.binding !== toolBinding(r)) return unresolved('tools.binding', 'CONTEXT_MISMATCH')
-  if (result.state === 'BLOCK') {
-    if (!damageObserved(r)) return unresolved('reason', 'CONFLICTING_REPORT')
-    return { state: result.state, issues: result.issues }
-  }
+  if (result.state !== 'ALLOW') return { state: result.state, issues: result.issues }
 
   if (role === 'VIDEO' && r.videoDisplayVersion !== videoDisplayVersion(r.format))
     return unresolved('videoDisplayVersion', 'FRAME_GEOMETRY_RECHECK_REQUIRED')

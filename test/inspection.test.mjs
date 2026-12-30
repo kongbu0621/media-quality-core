@@ -611,7 +611,10 @@ test('unbound evidence cannot impose a block on another file or answer its const
   const constraints = { expected: other, primary: 0, maxWidth: 1, geometry: 'ENCODED' }
   assert.equal(check(fixture, constraints).state, 'UNRESOLVED')
   assert.equal(check({ ...fixture, status: 'INVALID' }, constraints).state, 'UNRESOLVED')
-  assert.equal(check({ ...fixture, status: 'INVALID' }).state, 'BLOCK')
+  // The successful REQUEST_COVERED rows do not explain an INVALID label.
+  const conflict = check({ ...fixture, status: 'INVALID' })
+  assert.equal(conflict.state, 'UNRESOLVED')
+  assert.deepEqual(conflict.issues, [{ path: 'reason', code: 'CONFLICTING_REPORT', state: 'UNRESOLVED' }])
   for (const options of [
     { expected: null },
     { duration: null },

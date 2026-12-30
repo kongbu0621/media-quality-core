@@ -409,6 +409,34 @@ test('missing terminal evidence on a sibling requires a zero exit in both decode
   }
 })
 
+test('local checks and delivery validation distinguish an invalid label from observed damage', () => {
+  const { report, opts } = structuredClone(mp4)
+  Object.assign(report, { status: 'INVALID', reason: 'DECODE' })
+  for (const stream of report.streamInventory) delete stream.geometryFrames
+  for (const row of report.checkedStreams)
+    Object.assign(row, { status: 'INCOMPLETE', reason: 'TOOL_UNAVAILABLE', frames: 0, range: null, exitCode: null })
+  const verify = state => {
+    for (const result of [check(report), check(report, opts), validateEvidence(report, opts)]) {
+      assert.equal(result.state, state)
+      if (state === 'UNRESOLVED') {
+        assert.ok(result.issues.some(i => i.path === 'reason' && i.code === 'CONFLICTING_REPORT'))
+        assert.ok(result.issues.every(i => i.state === state))
+      }
+    }
+  }
+  verify('UNRESOLVED')
+  report.reason = 'DECODE_ERROR'
+  verify('UNRESOLVED')
+  Object.assign(report.checkedStreams[1], { status: 'INVALID', reason: 'DECODE_ERROR', exitCode: 1 })
+  verify('BLOCK')
+  report.checkedStreams[0].exitCode = 0
+  verify('UNRESOLVED')
+  report.checkedStreams.shift()
+  verify('BLOCK')
+  report.checkedStreams.push(structuredClone(report.checkedStreams[0]))
+  verify('UNRESOLVED')
+})
+
 test('an unavailable decoder cannot produce frames, an exit code or a damage observation', async () => {
   for (const mode of ['FULL', 'SAMPLE']) {
     const item = await read('tracks.mp4', mode)
