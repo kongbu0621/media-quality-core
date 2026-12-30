@@ -1,4 +1,4 @@
-import { createReadStream } from 'node:fs'
+import type { FileHandle } from 'node:fs/promises'
 import { imageGeometry } from './orientation.js'
 import { progressive } from './progressive.js'
 
@@ -146,7 +146,7 @@ function baseline(frame: Buffer, scan: Buffer, tables: Tables, interval: number,
 // Track segment lengths so a thumbnail inside APP1 is not mistaken for
 // a second image. Validate all scans before accepting the first true EOI.
 export async function jpeg(
-  file: string,
+  input: FileHandle,
   bytes: number,
   signal: AbortSignal,
   geometry = imageGeometry(null)
@@ -167,8 +167,14 @@ export async function jpeg(
     remaining = 0
   let segment: Buffer | undefined
   let state: 'start' | 'soi' | 'body' | 'marker' | 'high' | 'low' = 'start'
-  for await (const chunk of createReadStream(file, { signal })) {
-    for (const byte of chunk as Buffer) {
+  // The parser returns at EOI, before a stream would reach EOF. Keep the
+  // handle with imageBoundary so it can await close on every return path.
+  const chunk = Buffer.alloc(65536)
+  while (position < bytes) {
+    signal.throwIfAborted()
+    const { bytesRead } = await input.read(chunk, 0, Math.min(chunk.length, bytes - position), position)
+    if (!bytesRead) return false
+    for (const byte of chunk.subarray(0, bytesRead)) {
       position++
       if (remaining) {
         if (segment) segment[segment.length - remaining] = byte

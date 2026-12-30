@@ -1,6 +1,6 @@
-import { imageDisplayVersion, imageSpec, isHash, videoSpec } from './model.js'
+import { imageDisplayVersion, imageSpec, isHash, videoDisplayVersion, videoSpec } from './model.js'
 import type { Inspection } from './model.js'
-import { coverage, dimension, fraction, index, positive, record, seconds, text } from './evidence.js'
+import { coverage, decodeOutcome, dimension, fraction, hasContext, index, pairStreams, positive, record, seconds, text } from './evidence.js'
 
 export interface Constraints {
   expected?: { sha256: string; byteLength: number }
@@ -34,6 +34,49 @@ function webpVerified(r: Inspection) {
   return payload === 'NONE' || ((payload === 'VP8L' || payload === 'ALPH') && text(r.tools?.magick))
 }
 
+function bindingError(r: Inspection, c: Constraints) {
+  if (!record(r)) return 'report'
+  if (r.schema !== 'Inspection/v1') return 'schema'
+  if (!isHash(r.inputSha256)) return 'inputSha256'
+  if (r.byteLength === null || !index(r.byteLength)) return 'byteLength'
+  const { expected } = c
+  if (expected === undefined) return null
+  if (!record(expected)) return 'expected'
+  if (!isHash(expected.sha256)) return 'expected.sha256'
+  if (!index(expected.byteLength)) return 'expected.byteLength'
+  if (r.inputSha256 !== expected.sha256) return 'inputSha256'
+  return r.byteLength === expected.byteLength ? null : 'byteLength'
+}
+
+// Damage can be observed before full coverage. A failed probe has no
+// inventory; a per-stream decoder failure must identify the affected row.
+function damageObserved(r: Inspection) {
+  if (
+    !Array.isArray(r.streamInventory) || !Array.isArray(r.checkedStreams) ||
+    !['PROBE', 'SAMPLE', 'FULL'].includes(r.mode) ||
+    (r.mode === 'SAMPLE' ? !positive(r.sampleMs) : r.sampleMs !== null)
+  ) return false
+  if (r.reason === 'PROBE_ERROR')
+    return r.inventoryComplete === false && !r.streamInventory.length && !r.checkedStreams.length
+  if (r.mode === 'PROBE' || r.inventoryComplete !== true || !r.checkedStreams.length) return false
+  // Damage may be known before every stream completes, but the row that
+  // witnessed it still needs a unique source and a coherent decode record.
+  const { inventory, checks, invalid, duplicate } = pairStreams(r.streamInventory, r.checkedStreams)
+  if (invalid || duplicate.size) return false
+  let attempted = false
+  let failed = false
+  for (const [i, c] of checks) {
+    const stream = inventory.get(i)!
+    if (c.mode !== r.mode) return false
+    const outcome = decodeOutcome(stream, c, r)
+    if (!outcome || (stream.geometryFrames !== undefined && stream.geometryFrames !== c.frames)) return false
+    if (outcome !== 'NOT_STARTED') attempted = true
+    if (outcome === 'INVALID') failed = true
+  }
+  // A legacy report-level DECODE still needs an attempted decode.
+  return r.reason === 'DECODE' ? attempted : r.reason === 'DECODE_ERROR' && failed
+}
+
 export function check(r: Inspection, c: Constraints = {}) {
   const issues: { path: string; code: string; state: 'BLOCK' | 'UNRESOLVED' }[] = []
   function issue(path: string, code: string, block = false) {
@@ -59,25 +102,18 @@ export function check(r: Inspection, c: Constraints = {}) {
   if (!validIndices) issue('indices', 'INVALID_INDICES')
   const streams = Array.isArray(r?.streamInventory) ? r.streamInventory : []
   const rows = Array.isArray(r?.checkedStreams) ? r.checkedStreams : []
-  const { complete, extra, unknown, missing, uncovered } = coverage(
-    streams,
-    rows,
-    validIndices ? indices : undefined
-  )
+  const { complete, extra, unknown, missing, uncovered } = coverage(r, validIndices ? indices : undefined)
 
-  const bound =
-    record(r) &&
-    r.schema === 'Inspection/v1' &&
-    isHash(r.inputSha256) &&
-    r.byteLength !== null &&
-    index(r.byteLength) &&
-    (c.expected === undefined ||
-      (record(c.expected) && r.inputSha256 === c.expected.sha256 && r.byteLength === c.expected.byteLength))
-  if (!bound) issue('inputSha256', 'BINDING')
+  const binding = bindingError(r, c)
+  if (binding) issue(binding, 'BINDING')
   // A cancelled scan or failed final read never establishes that the file
   // still matches the snapshot. Preserve its observations as diagnostics.
   const usable =
-    bound && r.status !== 'CANCELLED' && !['ABORTED', 'INPUT_CHANGED', 'READ_FAILED'].includes(r.reason)
+    !binding && r.status !== 'CANCELLED' && !['ABORTED', 'INPUT_CHANGED', 'READ_FAILED'].includes(r.reason)
+  if (usable && r.status === 'INVALID' && !damageObserved(r)) {
+    issue('reason', 'CONFLICTING_REPORT')
+    return { state: 'UNRESOLVED', issues, extra, unknown, missing, uncovered } as const
+  }
   if (r?.status !== 'COMPLETE' || r.mode !== 'FULL' || r.inventoryComplete !== true)
     issue(
       'status',
@@ -89,12 +125,7 @@ export function check(r: Inspection, c: Constraints = {}) {
     r?.status === 'COMPLETE' &&
     r.mode === 'FULL' &&
     (!positive(r.byteLength) ||
-      !isHash(r.configDigest) ||
-      !isHash(r.toolchainDigest) ||
-      !text(r.inspector) ||
-      !text(r.tools?.ffprobe) ||
-      !text(r.tools?.ffmpeg) ||
-      (r.tools.magick !== undefined && !text(r.tools.magick)) ||
+      !hasContext(r) ||
       r.reason !== 'REQUEST_COVERED' ||
       r.sampleMs !== null)
   )
@@ -104,6 +135,8 @@ export function check(r: Inspection, c: Constraints = {}) {
     const video = streams.filter((s) => s?.kind === 'video' && s.attached === false)
     const spec = imageSpec(r.format)
     const container = videoSpec(r.format)
+    if (r.videoDisplayVersion !== undefined && videoDisplayVersion(r.format) === undefined)
+      issue('videoDisplayVersion', 'CONFLICTING_REPORT')
     if (spec?.codec !== 'webp' && r.webpLosslessPayload !== undefined) issue('format', 'CONFLICTING_REPORT')
     if (container?.integrity !== 'AVI_RIFF' && streams.some((s) => s?.aviTimingSlots !== undefined))
       issue('streamInventory', 'CONFLICTING_REPORT')
@@ -165,11 +198,15 @@ export function check(r: Inspection, c: Constraints = {}) {
       primary &&
       videoSpec(r.format) &&
       primary.geometryFrames !== rows.find((row) => row.index === primary.index)?.frames
+    const staleDisplay =
+      primary && c.geometry === 'DISPLAY' && r.videoDisplayVersion !== videoDisplayVersion(r.format)
+    if (staleDisplay && (c.maxWidth !== undefined || c.maxHeight !== undefined))
+      issue('videoDisplayVersion', 'FRAME_GEOMETRY_RECHECK_REQUIRED')
     for (const [key, limit] of [
       ['Width', c.maxWidth],
       ['Height', c.maxHeight],
     ] as const) {
-      if (limit === undefined) continue
+      if (limit === undefined || staleDisplay) continue
       if (needsRecheck) {
         issue(key, 'FRAME_GEOMETRY_RECHECK_REQUIRED')
         continue

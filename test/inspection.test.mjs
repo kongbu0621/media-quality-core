@@ -4,12 +4,14 @@ import { crc32, deflateSync } from 'node:zlib'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
+import { EventEmitter, getEventListeners } from 'node:events'
 import childProcess, { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { setTimeout as wait } from 'node:timers/promises'
 import { createInspector, inspect, check } from '../dist/index.js'
+import { DecoderProgress } from '../dist/process.js'
 
 const dir = mkdtempSync(join(tmpdir(), '验片 test '))
 after(() => rmSync(dir, { recursive: true, force: true }))
@@ -209,6 +211,7 @@ test('unsupported input and missing tools fail closed', async () => {
     { mode: 'other' },
     { mode: null },
     { timeoutMs: null },
+    { timeoutMs: 2147483648 },
     { streams: false },
     { streams: null },
     { mode: 'FULL', sampleMs: 5 },
@@ -262,6 +265,160 @@ test('last abort drains the child, retry is fresh', async () => {
   assert.equal((await pool.inspect(ok)).status, 'COMPLETE')
   assert.equal((await pool.inspect(ok, {}, c.signal)).status, 'CANCELLED')
 })
+test('completed scans and cache hits detach only their own abort listeners', async () => {
+  const pool = createInspector()
+  const { signal } = new AbortController()
+  const observer = () => {}
+  signal.addEventListener('abort', observer)
+  for (let i = 0; i < 2; i++) {
+    assert.equal((await pool.inspect(ok, {}, signal)).status, 'COMPLETE')
+    assert.deepEqual(getEventListeners(signal, 'abort'), [observer])
+  }
+  assert.equal(pool.stats().runs, 1)
+})
+
+test('a close failure after the final byte prevents delivery and cache insertion', async () => {
+  const read = fs.createReadStream
+  for (const warm of [false, true])
+    for (const cancel of [false, true]) {
+      const pool = createInspector()
+      const controller = new AbortController()
+      if (warm) assert.deepEqual(await pool.inspect(ok), fixture)
+      let reads = 0, closed = false
+      try {
+        fs.createReadStream = (path, options) => {
+          if (path !== ok || ++reads !== 2) return read(path, options)
+          return read(path, {
+            ...options,
+            fs: {
+              open: fs.open,
+              read: fs.read,
+              close(fd, done) {
+                fs.close(fd, (error) => {
+                  closed = true
+                  if (cancel) controller.abort()
+                  done(error ?? Object.assign(Error('EIO ' + path), { code: 'EIO' }))
+                })
+              },
+            },
+          })
+        }
+        syncBuiltinESMExports()
+        const report = await pool.inspect(ok, {}, controller.signal)
+        assert.ok(closed)
+        assert.equal(report.status, cancel ? 'CANCELLED' : 'INCOMPLETE')
+        assert.equal(report.reason, cancel ? 'ABORTED' : 'READ_FAILED')
+        assert.deepEqual(report.checkedStreams, fixture.checkedStreams)
+        assert.equal(check(report).state, 'UNRESOLVED')
+        assert.ok(!JSON.stringify(report).includes(ok))
+        assert.equal(pool.stats().cached, warm ? 1 : 0)
+        assert.deepEqual(getEventListeners(controller.signal, 'abort'), [])
+      } finally {
+        fs.createReadStream = read
+        syncBuiltinESMExports()
+      }
+      assert.deepEqual(await pool.inspect(ok), fixture)
+      assert.equal(pool.stats().runs, warm ? 1 : 2)
+    }
+})
+
+// Simulate exhaustion of fs.rm's own retries. Remove the retained fixture
+// with the original function after restoring the Node builtins.
+async function cleanupFailure(run, failAt = 1, onFailure) {
+  const remove = fs.promises.rm
+  let count = 0, retained, options
+  try {
+    fs.promises.rm = async (path, opts) => {
+      if (++count !== failAt) return remove(path, opts)
+      retained = path
+      options = opts
+      onFailure?.()
+      throw Object.assign(Error('EBUSY ' + path), { code: 'EBUSY' })
+    }
+    syncBuiltinESMExports()
+    const result = await run()
+    assert.ok(retained && existsSync(retained))
+    assert.ok(options.recursive && options.maxRetries > 0 && options.retryDelay > 0)
+    assert.ok(!JSON.stringify(result).includes('media-inspect-'))
+    return result
+  } finally {
+    fs.promises.rm = remove
+    syncBuiltinESMExports()
+    if (retained) await remove(retained, { recursive: true, force: true })
+  }
+}
+
+test('shared snapshot cleanup failure retains observations and never caches a success', async () => {
+  const pool = createInspector()
+  const results = await cleanupFailure(() => Promise.all([pool.inspect(ok), pool.inspect(ok)]))
+  for (const r of results) {
+    assert.equal(r.status, 'INCOMPLETE')
+    assert.equal(r.reason, 'SNAPSHOT_CLEANUP_FAILED')
+    assert.deepEqual(r.checkedStreams, fixture.checkedStreams)
+    assert.deepEqual(r.streamInventory, fixture.streamInventory)
+    assert.equal(check(r).state, 'UNRESOLVED')
+  }
+  assert.deepEqual(pool.stats(), { runs: 1, active: 0, cached: 0, subscribers: 0 })
+  assert.deepEqual(await pool.inspect(ok), fixture)
+  assert.equal(pool.stats().runs, 2)
+})
+
+test('cleanup of an unused snapshot affects only that follower or cache hit', async () => {
+  const pool = createInspector()
+  const results = await cleanupFailure(() => Promise.all([pool.inspect(ok), pool.inspect(ok)]), 2)
+  assert.deepEqual(results.find(r => r.status === 'COMPLETE'), fixture)
+  assert.equal(results.find(r => r.status === 'INCOMPLETE')?.reason, 'SNAPSHOT_CLEANUP_FAILED')
+  const hit = await cleanupFailure(() => pool.inspect(ok))
+  assert.equal(hit.status, 'INCOMPLETE')
+  assert.equal(hit.reason, 'SNAPSHOT_CLEANUP_FAILED')
+  assert.deepEqual(hit.checkedStreams, fixture.checkedStreams)
+  assert.deepEqual(await pool.inspect(ok), fixture)
+  assert.deepEqual(pool.stats(), { runs: 1, active: 0, cached: 1, subscribers: 0 })
+})
+
+test('snapshot cleanup failure preserves the original input or decoder failure', async () => {
+  const empty = file('empty-cleanup')
+  writeFileSync(empty, '')
+  for (const path of [empty, file('no-input'), broken]) {
+    const expected = await inspect(path)
+    assert.notEqual(expected.status, 'COMPLETE')
+    const result = await cleanupFailure(() => inspect(path))
+    assert.deepEqual(result, { ...expected, diagnostics: { snapshotCleanup: 'SNAPSHOT_CLEANUP_FAILED' } })
+  }
+})
+
+test('snapshot cleanup failure cannot replace cancellation or leave an active job', async () => {
+  const pool = createInspector()
+  const c = new AbortController()
+  const result = await cleanupFailure(async () => {
+    const pending = pool.inspect(ok, {}, c.signal)
+    await untilActive(pool)
+    c.abort()
+    return pending
+  })
+  assert.equal(result.status, 'CANCELLED')
+  assert.equal(result.reason, 'ABORTED')
+  assert.equal(result.diagnostics.snapshotCleanup, 'SNAPSHOT_CLEANUP_FAILED')
+  assert.deepEqual(pool.stats(), { runs: 1, active: 0, cached: 0, subscribers: 0 })
+})
+
+test('cancelling during private cleanup keeps both the tool failure and the cleanup warning', async () => {
+  const pool = createInspector()
+  const c = new AbortController()
+  const result = await cleanupFailure(
+    () => pool.inspect(ok, { mode: 'PROBE', ffprobe: file('no-such-probe') }, c.signal),
+    1,
+    () => c.abort()
+  )
+  assert.equal(result.status, 'CANCELLED')
+  assert.equal(result.reason, 'ABORTED')
+  assert.deepEqual(result.diagnostics, {
+    priorReason: 'TOOL_UNAVAILABLE',
+    snapshotCleanup: 'SNAPSHOT_CLEANUP_FAILED',
+  })
+  assert.deepEqual(pool.stats(), { runs: 0, active: 0, cached: 0, subscribers: 0 })
+})
+
 test('same path changed during scan invalidates the report', async () => {
   const path = file('change.mp4'),
     pool = createInspector()
@@ -280,6 +437,32 @@ test('CLI stdout is JSON and exit status distinguishes failure', () => {
     const p = spawnSync(process.execPath, ['dist/cli.js', f], { encoding: 'utf8' })
     assert.equal(p.status, code)
     assert.equal(JSON.parse(p.stdout).schema, 'Inspection/v1')
+  }
+})
+
+test('CLI honours SIGINT during snapshot cleanup even when the input already failed', () => {
+  const empty = file('empty-cli')
+  writeFileSync(empty, '')
+  // Trigger the installed handler at a deterministic point during cleanup.
+  const preload = `
+    import fs from 'node:fs'
+    import { syncBuiltinESMExports } from 'node:module'
+    const remove = fs.promises.rm
+    fs.promises.rm = (...args) => {
+      process.emit('SIGINT')
+      return remove(...args)
+    }
+    syncBuiltinESMExports()
+  `
+  for (const [path, priorReason] of [[file('missing-cli'), 'READ_FAILED'], [empty, 'EMPTY_FILE']]) {
+    const args = ['--import', 'data:text/javascript,' + encodeURIComponent(preload), 'dist/cli.js', path]
+    const result = spawnSync(process.execPath, args, { encoding: 'utf8' })
+    assert.equal(result.status, 130, result.stderr)
+    const report = JSON.parse(result.stdout)
+    assert.equal(report.status, 'CANCELLED')
+    assert.equal(report.reason, 'ABORTED')
+    assert.equal(report.diagnostics.priorReason, priorReason)
+    assert.ok(!result.stdout.includes(path))
   }
 })
 
@@ -428,7 +611,10 @@ test('unbound evidence cannot impose a block on another file or answer its const
   const constraints = { expected: other, primary: 0, maxWidth: 1, geometry: 'ENCODED' }
   assert.equal(check(fixture, constraints).state, 'UNRESOLVED')
   assert.equal(check({ ...fixture, status: 'INVALID' }, constraints).state, 'UNRESOLVED')
-  assert.equal(check({ ...fixture, status: 'INVALID' }).state, 'BLOCK')
+  // The successful REQUEST_COVERED rows do not explain an INVALID label.
+  const conflict = check({ ...fixture, status: 'INVALID' })
+  assert.equal(conflict.state, 'UNRESOLVED')
+  assert.deepEqual(conflict.issues, [{ path: 'reason', code: 'CONFLICTING_REPORT', state: 'UNRESOLVED' }])
   for (const options of [
     { expected: null },
     { duration: null },
@@ -514,6 +700,7 @@ else if (process.argv.includes('0:0')) {
     const pool = createInspector()
     const a = new AbortController(),
       b = new AbortController()
+    for (const c of [a, b]) c.signal.addEventListener('abort', e => e.stopImmediatePropagation())
     const first = pool.inspect(ok, { ffmpeg, timeoutMs: 8000 }, a.signal)
     const last = pool.inspect(ok, { ffmpeg, timeoutMs: 8000 }, b.signal)
     try {
@@ -525,6 +712,7 @@ else if (process.argv.includes('0:0')) {
       assert.equal(partial.status, 'CANCELLED')
       assert.equal(partial.checkedStreams.length, 1)
       assert.equal(partial.checkedStreams[0].status, 'INVALID')
+      assert.equal(pool.stats().subscribers, 1)
       partial.checkedStreams.length = 0
       b.abort()
       const stopped = await last
@@ -608,6 +796,55 @@ test('JPEG must end at the first actual EOI, ignoring marker bytes in a length-d
     const r = await inspectBytes('extra-eoi', Buffer.concat([data, extra]))
     assert.notEqual(r.status, 'COMPLETE')
     assert.notEqual(check(r, { role: 'COVER' }).state, 'ALLOW')
+  }
+})
+
+test('JPEG snapshot cleanup waits for the parser handle, including close failures and cancellation', async () => {
+  const name = 'parser-close.jpg'
+  const data = still(name, 'mjpeg')
+  const { open, rm } = fs.promises
+  for (const outcome of ['fail', 'abort', 'success']) {
+    const pool = createInspector()
+    const controller = new AbortController()
+    const events = []
+    try {
+      fs.promises.open = async (...args) => {
+        const input = await open(...args)
+        if (!args[0].endsWith('snapshot')) return input
+        // A short first read leaves the EOI marker split across two chunks.
+        const read = input.read.bind(input)
+        input.read = (buf, offset, length, position) =>
+          read(buf, offset, Math.min(length, data.length - 1), position)
+        const close = input.close.bind(input)
+        input.close = async () => {
+          if (outcome === 'abort') controller.abort()
+          await close()
+          events.push('closed')
+          if (outcome === 'fail') throw Error('EIO ' + args[0])
+        }
+        return input
+      }
+      fs.promises.rm = (...args) => {
+        events.push('cleanup')
+        return rm(...args)
+      }
+      syncBuiltinESMExports()
+      const report = await pool.inspect(file(name), {}, controller.signal)
+      assert.deepEqual(events, ['closed', 'cleanup'])
+      assert.equal(report.checkedStreams[0]?.frames, 1)
+      assert.ok(!JSON.stringify(report).includes('media-inspect-'))
+      if (outcome === 'success') assert.equal(check(report, coverOptions).state, 'ALLOW')
+      else {
+        assert.equal(report.status, outcome === 'fail' ? 'INCOMPLETE' : 'CANCELLED')
+        assert.equal(report.reason, outcome === 'fail' ? 'INSPECTION_FAILED' : 'ABORTED')
+        assert.equal(check(report, coverOptions).state, 'UNRESOLVED')
+      }
+      assert.equal(pool.stats().cached, outcome === 'success' ? 1 : 0)
+    } finally {
+      fs.promises.open = open
+      fs.promises.rm = rm
+      syncBuiltinESMExports()
+    }
   }
 })
 
@@ -766,6 +1003,34 @@ test('older display measurements need rechecking only for display constraints', 
   assert.equal(check(legacy).state, 'ALLOW')
 })
 
+test('ambiguous Matroska rotation tags cannot establish a display axis', async () => {
+  const path = make('angle.mkv', '-i', ok, '-an', '-c:v', 'copy')
+  const probe = JSON.parse(
+    execFileSync('ffprobe', ['-v', 'error', '-show_streams', '-show_format', '-of', 'json', path])
+  )
+  const matrix = JSON.parse(
+    execFileSync('ffprobe', ['-v', 'error', '-show_streams', '-of', 'json', rotated])
+  ).streams[0].side_data_list
+  await withStage(
+    (binary, args) => binary === 'ffprobe' && args.includes('json'),
+    () => 'console.log(' + JSON.stringify(JSON.stringify(probe)) + ')',
+    async () => {
+      for (const [tags, transforms] of [
+        [{ ROTATE: '45' }], [{ Rotate: '' }], [{ rotate: '90', ROTATE: '0' }], [{ ROTATE: '0' }, matrix]
+      ]) {
+        probe.streams[0].tags = tags
+        probe.streams[0].side_data_list = transforms
+        const report = await inspect(path)
+        assert.equal(report.status, 'COMPLETE')
+        const row = report.streamInventory[0]
+        assert.deepEqual([row.rotation, row.displayWidth, row.displayHeight], [null, null, null])
+        assert.equal(check(report, { primary: 0, geometry: 'DISPLAY', maxHeight: 240 }).state, 'UNRESOLVED')
+        assert.equal(check(report, { primary: 0, geometry: 'ENCODED', maxHeight: 240 }).state, 'ALLOW')
+      }
+    }
+  )
+})
+
 test('video limits need matching frame geometry evidence on the chosen stream', async () => {
   const r = JSON.parse(JSON.stringify(await inspect(extra)))
   const by = (primary, geometry) => check(r, { primary, geometry, maxWidth: 160 })
@@ -841,6 +1106,132 @@ async function withStage(match, script, exercise) {
     syncBuiltinESMExports()
   }
 }
+
+test('stopping event propagation cannot delay cancellation of a version probe', async () => {
+  const marker = file('version-started')
+  const c = new AbortController()
+  c.signal.addEventListener('abort', e => e.stopImmediatePropagation())
+  await withStage(
+    (binary, args) => binary === 'ffprobe' && args.includes('-version'),
+    () => "require('node:fs').writeFileSync(" + JSON.stringify(marker) + ",''); setInterval(()=>{},1000)",
+    async () => {
+      const pending = inspect(ok, { mode: 'PROBE', timeoutMs: 8000 }, c.signal)
+      try {
+        for (let i = 0; i < 800 && !existsSync(marker); i++) await wait(5)
+        assert.ok(existsSync(marker))
+        c.abort()
+        const report = await Promise.race([pending, wait(2000, null, { ref: false })])
+        assert.equal(report?.status, 'CANCELLED')
+      } finally {
+        c.abort()
+        await pending
+      }
+    }
+  )
+})
+
+test('a stalled version probe reports timeout without starting an inspection', async () => {
+  const pool = createInspector()
+  await withStage(
+    (binary, args) => binary === 'ffprobe' && args.includes('-version'),
+    () => 'setInterval(() => {}, 1000)',
+    async () => {
+      const report = await pool.inspect(ok, { mode: 'PROBE', timeoutMs: 300 })
+      assert.equal(report.status, 'INCOMPLETE')
+      assert.equal(report.reason, 'TIMEOUT')
+      assert.deepEqual(pool.stats(), { runs: 0, active: 0, cached: 0, subscribers: 0 })
+    }
+  )
+})
+
+test('a synchronous spawn failure preserves the other tool version and permits a retry', async () => {
+  const pool = createInspector()
+  await withStage(
+    (binary, args) => binary === 'ffprobe' && args.includes('-version'),
+    () => { throw Object.assign(Error('invalid path ' + ok), { code: 'ENAMETOOLONG' }) },
+    async () => {
+      const report = await pool.inspect(ok)
+      assert.equal(report.status, 'INCOMPLETE')
+      assert.equal(report.reason, 'TOOL_UNAVAILABLE')
+      assert.equal(report.tools.ffprobe, null)
+      assert.equal(report.tools.ffmpeg, fixture.tools.ffmpeg)
+      assert.ok(!JSON.stringify(report).includes(ok))
+      assert.deepEqual(pool.stats(), { runs: 0, active: 0, cached: 0, subscribers: 0 })
+    }
+  )
+  assert.deepEqual(await pool.inspect(ok), fixture)
+})
+
+test('a failed spawn without pipes waits for close and leaves no abort listener or exit code', async () => {
+  const real = childProcess.spawn
+  const pool = createInspector()
+  const { signal } = new AbortController()
+  const observer = () => {}
+  signal.addEventListener('abort', observer)
+  let closed = 0
+  try {
+    for (const version of [true, false]) {
+      childProcess.spawn = (binary, args, options) => {
+        if (binary !== 'ffmpeg' || args.includes('-version') !== version) return real(binary, args, options)
+        // With EMFILE Node can return a ChildProcess without a PID or stdio.
+        const child = new EventEmitter()
+        process.nextTick(() => {
+          child.emit('error', Object.assign(Error('too many open files'), { code: 'EMFILE' }))
+          setImmediate(() => {
+            closed++
+            child.emit('close', -24)
+          })
+        })
+        return child
+      }
+      syncBuiltinESMExports()
+      const report = await pool.inspect(ok, {}, signal)
+      assert.equal(report.reason, 'TOOL_UNAVAILABLE')
+      assert.equal(report.status, 'INCOMPLETE')
+      assert.equal(closed, version ? 1 : 3)
+      assert.deepEqual(getEventListeners(signal, 'abort'), [observer])
+      assert.equal(report.checkedStreams.length, version ? 0 : 2)
+      for (const row of report.checkedStreams) {
+        assert.equal(row.reason, 'TOOL_UNAVAILABLE')
+        assert.equal(row.exitCode, null)
+      }
+      assert.equal(pool.stats().cached, 0)
+    }
+  } finally {
+    childProcess.spawn = real
+    syncBuiltinESMExports()
+  }
+  assert.deepEqual(await pool.inspect(ok), fixture)
+})
+
+test('required tool version checks retain failure reasons and the other tool identity', async () => {
+  const pool = createInspector()
+  const original = await pool.inspect(ok)
+  for (const [tool, other] of [['ffprobe', 'ffmpeg'], ['ffmpeg', 'ffprobe']]) {
+    let script
+    await withStage(
+      (binary, args) => binary === tool && args.includes('-version'),
+      () => script,
+      async () => {
+        for (const [output, reason] of [
+          ["console.log('" + tool + " version example'); process.exitCode = 1", 'TOOL_ERROR'],
+          ["console.log('unreadable version')", 'TOOL_ERROR'],
+          ["process.stdout.write('x'.repeat(2 ** 21 + 1))", 'OUTPUT_LIMIT'],
+        ]) {
+          script = output
+          const report = await pool.inspect(ok)
+          assert.equal(report.status, 'INCOMPLETE')
+          assert.equal(report.reason, reason)
+          assert.equal(report.tools[tool], null)
+          assert.equal(report.tools[other], original.tools[other])
+          assert.notEqual(report.toolchainDigest, original.toolchainDigest)
+        }
+      }
+    )
+  }
+  assert.deepEqual(await pool.inspect(ok), original)
+  assert.deepEqual(pool.stats(), { runs: 1, active: 0, cached: 1, subscribers: 0 })
+})
 
 test('inconsistent cover decoder output cannot certify a single image', async () => {
   const name = 'decoder-output.jpg'
@@ -1316,6 +1707,7 @@ test('a one-frame MP4 attachment is neither short playback nor an independent co
     assert.equal(check(r, coverOptions).state, 'UNRESOLVED')
     const decision = check(r, { role: 'VIDEO', primary: 0 })
     assert.equal(decision.state, 'UNRESOLVED')
+    assert.deepEqual(decision.uncovered, [])
     assert.ok(decision.issues.some((x) => x.code === 'ATTACHED_PICTURE'))
   }
 })
@@ -1524,6 +1916,29 @@ test('a missing WebP decoder cannot reuse success and unrelated inputs still wor
   }
   await assert.rejects(inspect(path, { magick: '  ' }), RangeError)
 })
+test('a failed optional version check affects only WebP payloads requiring that decoder', async () => {
+  const opaque = Buffer.concat([alphaPlane.subarray(0, 30), alphaPlane.subarray(alphaPlane.indexOf('VP8 '))])
+  opaque.writeUInt32LE(opaque.length - 8, 4)
+  opaque[20] = 0
+  const pool = createInspector()
+  await withStage(
+    (binary, args) => binary === 'magick' && args.includes('-version'),
+    () => "console.log('wrong tool')",
+    async () => {
+      for (const bytes of [lossless, alphaPlane]) {
+        const r = await inspectBytes('needs-magick', bytes, pool)
+        assert.equal(r.reason, 'TOOL_ERROR')
+        assert.equal(r.status, 'INCOMPLETE')
+        assert.equal(r.imageIntegrity, undefined)
+      }
+      const other = await inspectBytes('opaque-vp8x', opaque, pool)
+      assert.equal(other.webpLosslessPayload, 'NONE')
+      assert.equal(check(other, coverOptions).state, 'ALLOW')
+      assert.equal(pool.stats().cached, 1)
+    }
+  )
+})
+
 test('lossless verification requires actual pixel output and drains on cancellation', async () => {
   const path = file('cancel-lossless.webp')
   writeFileSync(path, lossless)
@@ -1776,7 +2191,7 @@ test('unsupported cover classification is independent of the temporary directory
 async function controlledCover(name, cases) {
   const path = file(name)
   writeFileSync(path, still(name + '.jpg', 'mjpeg'))
-  const pool = createInspector()
+  let pool = createInspector()
   let script
   await withStage(
     (binary, args) => binary === 'ffmpeg' && args.includes('framecrc'),
@@ -1791,8 +2206,14 @@ async function controlledCover(name, cases) {
         const r = await pool.inspect(path)
         assert.equal(r.checkedStreams[0].frames, 1)
         assert.equal(r.reason, reason)
-        assert.notEqual(check(r, coverOptions).state, 'ALLOW')
-        assert.equal(pool.stats().cached, 0)
+        if (reason === 'REQUEST_COVERED') {
+          assert.equal(check(r, coverOptions).state, 'ALLOW')
+          assert.equal(pool.stats().cached, 1)
+          pool = createInspector()
+        } else {
+          assert.notEqual(check(r, coverOptions).state, 'ALLOW')
+          assert.equal(pool.stats().cached, 0)
+        }
       }
     }
   )
@@ -1811,7 +2232,33 @@ test('a stale end marker cannot certify a later unfinished decode', async () => 
   await controlledCover('unfinished', [
     ['', 'progress=end\nframe=2\nprogress=continue\n', 'NO_END_EVIDENCE'],
     ['', 'progress=end\r\nframe=2', 'NO_END_EVIDENCE'],
+    // A 4096-character tail would incorrectly drop the prefix of this line.
+    ['', 'progress=end\ncopyprogress=end' + ' '.repeat(4084), 'NO_END_EVIDENCE'],
+    ['', 'progress=end\r\n' + ' '.repeat(16384), 'REQUEST_COVERED'],
   ])
+})
+
+test('only complete end markers on real line boundaries survive arbitrary progress splits', () => {
+  for (const [text, expected] of [
+    ['progress=end', true],
+    ['frame=2\r\nprogress=end\r\n\t \n', true],
+    ['progress=end\nprogress=continue\nprogress=end  ', true],
+    ['progress=continue\nprogress=en', false],
+    ['progress=end\n copyprogress=end', false],
+    ['progress=end\nprogress=endx', false],
+    ['progress=end\nprogress=continue', false],
+    ['progress=\nend', false],
+  ]) {
+    for (let split = 0; split <= text.length; split++) {
+      const progress = new DecoderProgress()
+      progress.write(text.slice(0, split))
+      progress.write(text.slice(split))
+      assert.equal(progress.ended, expected, JSON.stringify({ text, split }))
+    }
+    const progress = new DecoderProgress()
+    for (const ch of text) progress.write(ch)
+    assert.equal(progress.ended, expected)
+  }
 })
 
 const exifRotate = Buffer.from('49492a0008000000010012010300010000000600000000000000', 'hex')

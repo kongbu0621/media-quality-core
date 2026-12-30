@@ -1,19 +1,23 @@
 import { createHash } from 'node:crypto'
+import { addAbortListener } from 'node:events'
 import { createReadStream, createWriteStream, type BigIntStats } from 'node:fs'
 import { lstat, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { pipeline } from 'node:stream/promises'
+import { finished, pipeline } from 'node:stream/promises'
 import {
   decimal,
+  inspector,
+  toolBinding,
   hash,
   imageSpec,
   imageCheckVersions,
   imageDisplayVersion,
   isHash,
-  stream,
+  streamInventory,
   setDisplay,
   videos,
+  videoDisplayVersion,
   videoSpec,
 } from './model.js'
 import { containerBoundary } from './container.js'
@@ -24,7 +28,8 @@ import { imageGeometry } from './orientation.js'
 export type * from './model.js'
 export { check, type Constraints } from './check.js'
 
-const inspector = '0.1.0-alpha.1'
+export { evidenceContract, imagePixelAspect, isEvidenceEnvelope, validateEvidence, type EvidenceRequest, type EvidenceResult } from './validation.js'
+
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0 && n <= 2147483647
 
 class InputChanged extends Error {}
@@ -55,11 +60,9 @@ async function readBytes(path: string, signal: AbortSignal, copy?: string) {
     digest.update(chunk)
   })
   if (copy) await pipeline(source, createWriteStream(copy, { flags: 'wx', mode: 0o600 }), { signal })
-  else
-    await new Promise<void>((resolve, reject) => {
-      source.once('end', resolve)
-      source.once('error', reject)
-    })
+  // EOF precedes descriptor close. A late close error must invalidate even
+  // a cache hit before we compare the final stamp and deliver the report.
+  else await finished(source, { cleanup: true })
   if (!Number.isSafeInteger(size)) throw Error('SIZE')
   // A stream can finish reading an old inode after a rename, or after an
   // already-read prefix was overwritten. Check the path around both reads.
@@ -68,13 +71,16 @@ async function readBytes(path: string, signal: AbortSignal, copy?: string) {
   return { identity: { inputSha256: digest.digest('hex'), byteLength: size }, prefix, stamp: after }
 }
 
-async function version(binary: string, signal: AbortSignal, timeout: number, name: string) {
+async function version(binary: string | null, signal: AbortSignal, timeout: number, name: string) {
+  if (binary === null) return { identity: null, failure: null }
   const r = await run(binary, ['-version'], signal, timeout)
+  if (r.failure) return { identity: null, failure: r.failure }
   const first = r.out.split(/\r?\n/, 1)[0]!
   const version = first.split(/\s+/)[2]
   const label = name === 'magick' ? 'Version: ImageMagick ' : name + ' version '
-  if (r.failure || r.code !== 0 || !first.startsWith(label) || !version) return null
-  return { version, fingerprint: hash([binary, r.out]) }
+  if (r.code !== 0 || !first.startsWith(label) || !version)
+    return { identity: null, failure: 'TOOL_ERROR' }
+  return { identity: { version, fingerprint: hash([binary, r.out]) }, failure: null }
 }
 
 async function analyze(
@@ -108,7 +114,14 @@ async function analyze(
     if (!Array.isArray(data.streams) || !data.streams.length) throw Error('NO_STREAMS')
     report.format = data.format?.format_name ?? null
     report.containerDuration = decimal(data.format?.duration)
-    report.streamInventory = data.streams.map(stream)
+    // Only the probe identifies the demuxer. Bind its display policy
+    // without changing existing reports for unrelated formats.
+    const displayVersion = videoDisplayVersion(report.format)
+    if (displayVersion !== undefined) {
+      report.configDigest = hash([report.configDigest, { videoDisplayVersion: displayVersion }])
+      report.tools.binding = toolBinding(report)
+    }
+    report.streamInventory = streamInventory(data.streams, displayVersion !== undefined)
     const spec = imageSpec(report.format)
     const image = spec && report.streamInventory.length === 1 ? report.streamInventory[0] : undefined
     const geometry = imageGeometry(image?.rotation ?? null)
@@ -163,9 +176,48 @@ async function analyze(
       report.imageIntegrity = spec.integrity
       report.imageCheckVersion = spec.version
     }
+    if (video && displayVersion !== undefined) report.videoDisplayVersion = displayVersion
     return { ...report, status: 'COMPLETE' as const, reason: 'REQUEST_COVERED' }
   } catch {
     return { ...report, reason: 'INSPECTION_FAILED' }
+  }
+}
+
+// Keep both outcomes. A temporary file can still be busy after a tool
+// closes. Never expose a filesystem error (or its path) in a report.
+async function finishSnapshot(dir: string, work: Inspection | Promise<Inspection>): Promise<Inspection> {
+  let report: Inspection
+  let removed = true
+  try {
+    report = await work
+  } finally {
+    try {
+      await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 })
+    } catch {
+      removed = false
+    }
+  }
+  if (removed) return report
+  // A follower may be sharing this report with a successful subscriber or
+  // a cache entry. Keep the cleanup outcome local to the affected copy.
+  const reason = 'SNAPSHOT_CLEANUP_FAILED'
+  return {
+    ...report,
+    ...(report.status === 'COMPLETE' ? { status: 'INCOMPLETE' as const, reason } : {}),
+    diagnostics: { ...report.diagnostics, snapshotCleanup: reason },
+  }
+}
+
+// Early failures skip the subscriber's final verification. Honour a late
+// abort after this caller's own cleanup, without cancelling any shared work.
+async function finishFailure(dir: string, failure: Inspection, signal: AbortSignal): Promise<Inspection> {
+  const result = await finishSnapshot(dir, failure)
+  if (!signal.aborted || result.status === 'CANCELLED') return result
+  return {
+    ...result,
+    status: 'CANCELLED',
+    reason: 'ABORTED',
+    diagnostics: { ...result.diagnostics, priorReason: result.reason },
   }
 }
 
@@ -259,21 +311,26 @@ export function createInspector(maxEntries = 16) {
       const input = join(dir, 'snapshot')
       const { prefix, identity, stamp } = await readBytes(path, signal, input)
       Object.assign(base, identity)
-      if (signal.aborted) return cancelled()
-      if (!identity.byteLength) return { ...base, status: 'INVALID', reason: 'EMPTY_FILE' }
-      const probe = await version(binary.ffprobe, signal, timeout, 'ffprobe')
-      const decoder = mode === 'PROBE' ? null : await version(binary.ffmpeg, signal, timeout, 'ffmpeg')
+      if (signal.aborted) return finishSnapshot(dir, cancelled())
+      if (!identity.byteLength)
+        return finishFailure(dir, { ...base, status: 'INVALID', reason: 'EMPTY_FILE' }, signal)
+      const { identity: probe, failure: probeFailure } = await version(binary.ffprobe, signal, timeout, 'ffprobe')
+      const { identity: decoder, failure: decoderFailure } =
+        await version(mode === 'PROBE' ? null : binary.ffmpeg, signal, timeout, 'ffmpeg')
       // Fingerprint before sharing a job or using a cached result. VP8X
       // can carry either kind of data, so only require the tool after
       // parsing the actual chunks.
       const candidate =
         mode === 'FULL' && prefix.startsWith('RIFF') && ['WEBPVP8L', 'WEBPVP8X'].includes(prefix.slice(8))
-      const magick = candidate ? await version(binary.magick, signal, timeout, 'magick') : null
-      if (signal.aborted) return cancelled()
+      const { identity: magick, failure: imageFailure } =
+        await version(candidate ? binary.magick : null, signal, timeout, 'magick')
+      if (signal.aborted) return finishSnapshot(dir, cancelled())
       base.tools = { ffprobe: probe?.version ?? null, ffmpeg: decoder?.version ?? null }
       if (magick) base.tools.magick = magick.version
       base.toolchainDigest = hash(candidate ? [probe, decoder, magick] : [probe, decoder])
-      if (!probe || (!decoder && mode !== 'PROBE')) return { ...base, reason: 'TOOL_UNAVAILABLE' }
+      base.tools.binding = toolBinding(base)
+      const requiredFailure = probeFailure ?? decoderFailure
+      if (requiredFailure) return finishFailure(dir, { ...base, reason: requiredFailure }, signal)
       const key = hash([identity, base.configDigest, base.toolchainDigest])
       report = cache.get(key)
       if (!report) {
@@ -281,13 +338,12 @@ export function createInspector(maxEntries = 16) {
         if (!job) {
           runs++
           const controller = new AbortController()
-          const owned = dir
           const observed = structuredClone(base)
-          const result = analyze(input, observed, binary, streams, timeout, controller.signal).finally(
-            async () => {
+          const result = finishSnapshot(
+            dir,
+            analyze(input, observed, binary, streams, timeout, controller.signal).finally(() => {
               if (active.get(key)?.controller === controller) active.delete(key)
-              await rm(owned, { recursive: true, force: true })
-            }
+            })
           )
           dir = undefined
           job = { result, controller, observed, subscribers: 0 }
@@ -295,16 +351,15 @@ export function createInspector(maxEntries = 16) {
         }
         const shared = job
         shared.subscribers++
-        let leave!: () => void
-        const abort = new Promise<Inspection>((resolve) => {
+        const abort = Promise.withResolvers<Inspection>()
+        const listener = addAbortListener(signal, () => {
           // A departing subscriber keeps only the facts observed so far.
-          leave = () => resolve(structuredClone(shared.observed))
-          signal.addEventListener('abort', leave, { once: true })
+          abort.resolve(structuredClone(shared.observed))
         })
         try {
-          report = await Promise.race([shared.result, abort])
+          report = await Promise.race([shared.result, abort.promise])
         } finally {
-          signal.removeEventListener('abort', leave)
+          listener[Symbol.dispose]()
           if (--shared.subscribers === 0 && signal.aborted) {
             if (active.get(key) === shared) active.delete(key)
             shared.controller.abort()
@@ -312,10 +367,14 @@ export function createInspector(maxEntries = 16) {
           }
         }
       }
+      // Missing and failed optional tools both have a null identity. Apply
+      // this caller's diagnosis only when the parsed payload needs the tool.
+      if (report.reason === 'WEBP_DECODER_UNAVAILABLE' && imageFailure && imageFailure !== 'TOOL_UNAVAILABLE')
+        report = { ...report, reason: imageFailure }
       // Dispose of a follower's or cache hit's unused copy before final
       // verification. Do not await cleanup between validation and delivery.
       if (dir) {
-        await rm(dir, { recursive: true, force: true })
+        report = await finishSnapshot(dir, report)
         dir = undefined
       }
       if (signal.aborted) return cancelled()
@@ -333,15 +392,14 @@ export function createInspector(maxEntries = 16) {
       }
       return structuredClone(report)
     } catch (error) {
-      return signal.aborted
+      const failed: Inspection = signal.aborted
         ? cancelled()
         : structuredClone({
             ...(report ?? base),
             status: 'INCOMPLETE',
             reason: error instanceof InputChanged ? 'INPUT_CHANGED' : 'READ_FAILED',
           })
-    } finally {
-      if (dir) await rm(dir, { recursive: true, force: true })
+      return dir ? finishFailure(dir, failed, signal) : failed
     }
   }
   return {

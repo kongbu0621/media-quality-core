@@ -1,8 +1,30 @@
 import { spawn } from 'node:child_process'
+import { addAbortListener } from 'node:events'
 import { agreesWithAspect } from './orientation.js'
 import { displayRotation, inputFormats, setDisplay, type Coverage, type Mode, type Stream } from './model.js'
 
 const maxOutput = 2 * 1024 * 1024
+
+// Match a whole line even when the pipe splits it across chunks. A failed
+// prefix stays failed until LF. Only trailing whitespace may follow the end
+// marker, so neither long lines nor blank tails need to be buffered.
+const endMarker = 'progress=end'
+export class DecoderProgress {
+  #matched = 0
+  ended = false
+
+  write(text: string) {
+    for (const ch of text) {
+      if (ch === '\n') {
+        this.#matched = 0
+        continue
+      }
+      this.#matched = this.#matched >= 0 && ch === endMarker[this.#matched] ? this.#matched + 1 : -1
+      if (!/\s/.test(ch)) this.ended = this.#matched === endMarker.length
+    }
+  }
+}
+
 export async function run(
   binary: string,
   args: string[],
@@ -12,21 +34,33 @@ export async function run(
 ) {
   let out = '',
     error = '',
-    progress = '',
     failure = ''
-  if (signal.aborted) return { out, error, progress, failure: 'ABORTED', code: null }
-  const child = spawn(binary, args, { stdio: ['ignore', 'pipe', 'pipe', 'pipe'], windowsHide: true })
+  if (signal.aborted) return { out, error, progressEnded: false, failure: 'ABORTED', code: null }
+  const unavailable = { out, error, progressEnded: false, failure: 'TOOL_UNAVAILABLE', code: null }
+  let child: ReturnType<typeof spawn>
+  try {
+    child = spawn(binary, args, { stdio: ['ignore', 'pipe', 'pipe', 'pipe'], windowsHide: true })
+  } catch {
+    return unavailable
+  }
+  child.once('error', () => {
+    failure ||= 'TOOL_UNAVAILABLE'
+  })
+  const closed = new Promise<number | null>((resolve) => child.once('close', resolve))
+  // EMFILE can leave even stdio uninitialised. Drain the failed start
+  // without installing a timeout or reporting a system error as an exit code.
+  if (child.pid === undefined) {
+    await closed
+    return unavailable
+  }
   function stop(why: string) {
     if (failure) return
     failure = why
     child.kill('SIGKILL')
   }
   const timer = setTimeout(() => stop('TIMEOUT'), timeout)
-  const abort = () => stop('ABORTED')
-  signal.addEventListener('abort', abort, { once: true })
-  child.once('error', () => {
-    failure ||= 'TOOL_UNAVAILABLE'
-  })
+  // Another observer of a caller-owned signal may stop event propagation.
+  const listener = addAbortListener(signal, () => stop('ABORTED'))
   child.stdout!.setEncoding('utf8').on('data', (text: string) => {
     if (failure) return
     out += text
@@ -44,16 +78,17 @@ export async function run(
     error += s
     if (error.length > maxOutput) stop('OUTPUT_LIMIT')
   })
-  child.stdio[3]?.on('data', (chunk) => {
-    progress = (progress + String(chunk)).slice(-4096)
-  })
+  const progress = new DecoderProgress()
+  const pipe = child.stdio[3]
+  if (pipe && 'setEncoding' in pipe)
+    pipe.setEncoding('utf8').on('data', (text: string) => progress.write(text))
   for (const pipe of child.stdio) pipe?.on('error', () => stop('PIPE_ERROR'))
   try {
-    const code = await new Promise<number | null>((resolve) => child.once('close', resolve))
-    return { out, error, progress, failure, code }
+    const code = await closed
+    return { out, error, progressEnded: progress.ended, failure, code }
   } finally {
     clearTimeout(timer)
-    signal.removeEventListener('abort', abort)
+    listener[Symbol.dispose]()
   }
 }
 
@@ -289,12 +324,12 @@ export async function decode(
     'pipe:1',
   ]
   const result = await run(binary, args, signal, timeout, evidence)
-  const { code, failure, error, progress } = result
+  const { code, failure, error, progressEnded } = result
   if (damaged(error, file)) return summary('INVALID', 'DECODE_ERROR', code)
   if (signal.aborted) return summary('CANCELLED', 'ABORTED', code)
   if (failure || code !== 0 || error.trim()) return summary('INCOMPLETE', failure || 'TOOL_ERROR', code)
   const tb = unit.match(/^([1-9]\d*)\/([1-9]\d*)$/)
-  if (!frames || !tb || malformed || result.out.trim() || !/(?:^|\n)progress=end\s*$/.test(progress))
+  if (!frames || !tb || malformed || result.out.trim() || !progressEnded)
     return summary('INCOMPLETE', 'NO_END_EVIDENCE', code)
   if (mode === 'FULL') {
     if (image && dimensions !== row.width + 'x' + row.height)
