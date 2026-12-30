@@ -324,7 +324,7 @@ test('a close failure after the final byte prevents delivery and cache insertion
 
 // Simulate exhaustion of fs.rm's own retries. Remove the retained fixture
 // with the original function after restoring the Node builtins.
-async function cleanupFailure(run, failAt = 1) {
+async function cleanupFailure(run, failAt = 1, onFailure) {
   const remove = fs.promises.rm
   let count = 0, retained, options
   try {
@@ -332,6 +332,7 @@ async function cleanupFailure(run, failAt = 1) {
       if (++count !== failAt) return remove(path, opts)
       retained = path
       options = opts
+      onFailure?.()
       throw Object.assign(Error('EBUSY ' + path), { code: 'EBUSY' })
     }
     syncBuiltinESMExports()
@@ -401,6 +402,23 @@ test('snapshot cleanup failure cannot replace cancellation or leave an active jo
   assert.deepEqual(pool.stats(), { runs: 1, active: 0, cached: 0, subscribers: 0 })
 })
 
+test('cancelling during private cleanup keeps both the tool failure and the cleanup warning', async () => {
+  const pool = createInspector()
+  const c = new AbortController()
+  const result = await cleanupFailure(
+    () => pool.inspect(ok, { mode: 'PROBE', ffprobe: file('no-such-probe') }, c.signal),
+    1,
+    () => c.abort()
+  )
+  assert.equal(result.status, 'CANCELLED')
+  assert.equal(result.reason, 'ABORTED')
+  assert.deepEqual(result.diagnostics, {
+    priorReason: 'TOOL_UNAVAILABLE',
+    snapshotCleanup: 'SNAPSHOT_CLEANUP_FAILED',
+  })
+  assert.deepEqual(pool.stats(), { runs: 0, active: 0, cached: 0, subscribers: 0 })
+})
+
 test('same path changed during scan invalidates the report', async () => {
   const path = file('change.mp4'),
     pool = createInspector()
@@ -419,6 +437,32 @@ test('CLI stdout is JSON and exit status distinguishes failure', () => {
     const p = spawnSync(process.execPath, ['dist/cli.js', f], { encoding: 'utf8' })
     assert.equal(p.status, code)
     assert.equal(JSON.parse(p.stdout).schema, 'Inspection/v1')
+  }
+})
+
+test('CLI honours SIGINT during snapshot cleanup even when the input already failed', () => {
+  const empty = file('empty-cli')
+  writeFileSync(empty, '')
+  // Trigger the installed handler at a deterministic point during cleanup.
+  const preload = `
+    import fs from 'node:fs'
+    import { syncBuiltinESMExports } from 'node:module'
+    const remove = fs.promises.rm
+    fs.promises.rm = (...args) => {
+      process.emit('SIGINT')
+      return remove(...args)
+    }
+    syncBuiltinESMExports()
+  `
+  for (const [path, priorReason] of [[file('missing-cli'), 'READ_FAILED'], [empty, 'EMPTY_FILE']]) {
+    const args = ['--import', 'data:text/javascript,' + encodeURIComponent(preload), 'dist/cli.js', path]
+    const result = spawnSync(process.execPath, args, { encoding: 'utf8' })
+    assert.equal(result.status, 130, result.stderr)
+    const report = JSON.parse(result.stdout)
+    assert.equal(report.status, 'CANCELLED')
+    assert.equal(report.reason, 'ABORTED')
+    assert.equal(report.diagnostics.priorReason, priorReason)
+    assert.ok(!result.stdout.includes(path))
   }
 })
 

@@ -199,6 +199,19 @@ async function finishSnapshot(dir: string, work: Inspection | Promise<Inspection
   }
 }
 
+// Early failures skip the subscriber's final verification. Honour a late
+// abort after this caller's own cleanup, without cancelling any shared work.
+async function finishFailure(dir: string, failure: Inspection, signal: AbortSignal): Promise<Inspection> {
+  const result = await finishSnapshot(dir, failure)
+  if (!signal.aborted || result.status === 'CANCELLED') return result
+  return {
+    ...result,
+    status: 'CANCELLED',
+    reason: 'ABORTED',
+    diagnostics: { ...result.diagnostics, priorReason: result.reason },
+  }
+}
+
 interface Job {
   controller: AbortController
   subscribers: number
@@ -290,7 +303,8 @@ export function createInspector(maxEntries = 16) {
       const { prefix, identity, stamp } = await readBytes(path, signal, input)
       Object.assign(base, identity)
       if (signal.aborted) return finishSnapshot(dir, cancelled())
-      if (!identity.byteLength) return finishSnapshot(dir, { ...base, status: 'INVALID', reason: 'EMPTY_FILE' })
+      if (!identity.byteLength)
+        return finishFailure(dir, { ...base, status: 'INVALID', reason: 'EMPTY_FILE' }, signal)
       const { identity: probe, failure: probeFailure } = await version(binary.ffprobe, signal, timeout, 'ffprobe')
       const { identity: decoder, failure: decoderFailure } =
         await version(mode === 'PROBE' ? null : binary.ffmpeg, signal, timeout, 'ffmpeg')
@@ -307,7 +321,7 @@ export function createInspector(maxEntries = 16) {
       base.toolchainDigest = hash(candidate ? [probe, decoder, magick] : [probe, decoder])
       base.tools.binding = toolBinding(base)
       const requiredFailure = probeFailure ?? decoderFailure
-      if (requiredFailure) return finishSnapshot(dir, { ...base, reason: requiredFailure })
+      if (requiredFailure) return finishFailure(dir, { ...base, reason: requiredFailure }, signal)
       const key = hash([identity, base.configDigest, base.toolchainDigest])
       report = cache.get(key)
       if (!report) {
@@ -376,7 +390,7 @@ export function createInspector(maxEntries = 16) {
             status: 'INCOMPLETE',
             reason: error instanceof InputChanged ? 'INPUT_CHANGED' : 'READ_FAILED',
           })
-      return dir ? finishSnapshot(dir, failed) : failed
+      return dir ? finishFailure(dir, failed, signal) : failed
     }
   }
   return {
