@@ -72,13 +72,16 @@ async function readBytes(path: string, signal: AbortSignal, copy?: string) {
   return { identity: { inputSha256: digest.digest('hex'), byteLength: size }, prefix, stamp: after }
 }
 
-async function version(binary: string, signal: AbortSignal, timeout: number, name: string) {
+async function version(binary: string | null, signal: AbortSignal, timeout: number, name: string) {
+  if (binary === null) return { identity: null, failure: null }
   const r = await run(binary, ['-version'], signal, timeout)
+  if (r.failure) return { identity: null, failure: r.failure }
   const first = r.out.split(/\r?\n/, 1)[0]!
   const version = first.split(/\s+/)[2]
   const label = name === 'magick' ? 'Version: ImageMagick ' : name + ' version '
-  if (r.failure || r.code !== 0 || !first.startsWith(label) || !version) return null
-  return { version, fingerprint: hash([binary, r.out]) }
+  if (r.code !== 0 || !first.startsWith(label) || !version)
+    return { identity: null, failure: 'TOOL_ERROR' }
+  return { identity: { version, fingerprint: hash([binary, r.out]) }, failure: null }
 }
 
 async function analyze(
@@ -290,21 +293,23 @@ export function createInspector(maxEntries = 16) {
       Object.assign(base, identity)
       if (signal.aborted) return finishSnapshot(dir, cancelled())
       if (!identity.byteLength) return finishSnapshot(dir, { ...base, status: 'INVALID', reason: 'EMPTY_FILE' })
-      const probe = await version(binary.ffprobe, signal, timeout, 'ffprobe')
-      const decoder = mode === 'PROBE' ? null : await version(binary.ffmpeg, signal, timeout, 'ffmpeg')
+      const { identity: probe, failure: probeFailure } = await version(binary.ffprobe, signal, timeout, 'ffprobe')
+      const { identity: decoder, failure: decoderFailure } =
+        await version(mode === 'PROBE' ? null : binary.ffmpeg, signal, timeout, 'ffmpeg')
       // Fingerprint before sharing a job or using a cached result. VP8X
       // can carry either kind of data, so only require the tool after
       // parsing the actual chunks.
       const candidate =
         mode === 'FULL' && prefix.startsWith('RIFF') && ['WEBPVP8L', 'WEBPVP8X'].includes(prefix.slice(8))
-      const magick = candidate ? await version(binary.magick, signal, timeout, 'magick') : null
+      const { identity: magick, failure: imageFailure } =
+        await version(candidate ? binary.magick : null, signal, timeout, 'magick')
       if (signal.aborted) return finishSnapshot(dir, cancelled())
       base.tools = { ffprobe: probe?.version ?? null, ffmpeg: decoder?.version ?? null }
       if (magick) base.tools.magick = magick.version
       base.toolchainDigest = hash(candidate ? [probe, decoder, magick] : [probe, decoder])
       base.tools.binding = toolBinding(base)
-      if (!probe || (!decoder && mode !== 'PROBE'))
-        return finishSnapshot(dir, { ...base, reason: 'TOOL_UNAVAILABLE' })
+      const requiredFailure = probeFailure ?? decoderFailure
+      if (requiredFailure) return finishSnapshot(dir, { ...base, reason: requiredFailure })
       const key = hash([identity, base.configDigest, base.toolchainDigest])
       report = cache.get(key)
       if (!report) {
@@ -341,6 +346,10 @@ export function createInspector(maxEntries = 16) {
           }
         }
       }
+      // Missing and failed optional tools both have a null identity. Apply
+      // this caller's diagnosis only when the parsed payload needs the tool.
+      if (report.reason === 'WEBP_DECODER_UNAVAILABLE' && imageFailure && imageFailure !== 'TOOL_UNAVAILABLE')
+        report = { ...report, reason: imageFailure }
       // Dispose of a follower's or cache hit's unused copy before final
       // verification. Do not await cleanup between validation and delivery.
       if (dir) {

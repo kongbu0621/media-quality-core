@@ -211,6 +211,7 @@ test('unsupported input and missing tools fail closed', async () => {
     { mode: 'other' },
     { mode: null },
     { timeoutMs: null },
+    { timeoutMs: 2147483648 },
     { streams: false },
     { streams: null },
     { mode: 'FULL', sampleMs: 5 },
@@ -960,6 +961,49 @@ test('stopping event propagation cannot delay cancellation of a version probe', 
   )
 })
 
+test('a stalled version probe reports timeout without starting an inspection', async () => {
+  const pool = createInspector()
+  await withStage(
+    (binary, args) => binary === 'ffprobe' && args.includes('-version'),
+    () => 'setInterval(() => {}, 1000)',
+    async () => {
+      const report = await pool.inspect(ok, { mode: 'PROBE', timeoutMs: 300 })
+      assert.equal(report.status, 'INCOMPLETE')
+      assert.equal(report.reason, 'TIMEOUT')
+      assert.deepEqual(pool.stats(), { runs: 0, active: 0, cached: 0, subscribers: 0 })
+    }
+  )
+})
+
+test('required tool version checks retain failure reasons and the other tool identity', async () => {
+  const pool = createInspector()
+  const original = await pool.inspect(ok)
+  for (const [tool, other] of [['ffprobe', 'ffmpeg'], ['ffmpeg', 'ffprobe']]) {
+    let script
+    await withStage(
+      (binary, args) => binary === tool && args.includes('-version'),
+      () => script,
+      async () => {
+        for (const [output, reason] of [
+          ["console.log('" + tool + " version example'); process.exitCode = 1", 'TOOL_ERROR'],
+          ["console.log('unreadable version')", 'TOOL_ERROR'],
+          ["process.stdout.write('x'.repeat(2 ** 21 + 1))", 'OUTPUT_LIMIT'],
+        ]) {
+          script = output
+          const report = await pool.inspect(ok)
+          assert.equal(report.status, 'INCOMPLETE')
+          assert.equal(report.reason, reason)
+          assert.equal(report.tools[tool], null)
+          assert.equal(report.tools[other], original.tools[other])
+          assert.notEqual(report.toolchainDigest, original.toolchainDigest)
+        }
+      }
+    )
+  }
+  assert.deepEqual(await pool.inspect(ok), original)
+  assert.deepEqual(pool.stats(), { runs: 1, active: 0, cached: 1, subscribers: 0 })
+})
+
 test('inconsistent cover decoder output cannot certify a single image', async () => {
   const name = 'decoder-output.jpg'
   still(name, 'mjpeg')
@@ -1643,6 +1687,29 @@ test('a missing WebP decoder cannot reuse success and unrelated inputs still wor
   }
   await assert.rejects(inspect(path, { magick: '  ' }), RangeError)
 })
+test('a failed optional version check affects only WebP payloads requiring that decoder', async () => {
+  const opaque = Buffer.concat([alphaPlane.subarray(0, 30), alphaPlane.subarray(alphaPlane.indexOf('VP8 '))])
+  opaque.writeUInt32LE(opaque.length - 8, 4)
+  opaque[20] = 0
+  const pool = createInspector()
+  await withStage(
+    (binary, args) => binary === 'magick' && args.includes('-version'),
+    () => "console.log('wrong tool')",
+    async () => {
+      for (const bytes of [lossless, alphaPlane]) {
+        const r = await inspectBytes('needs-magick', bytes, pool)
+        assert.equal(r.reason, 'TOOL_ERROR')
+        assert.equal(r.status, 'INCOMPLETE')
+        assert.equal(r.imageIntegrity, undefined)
+      }
+      const other = await inspectBytes('opaque-vp8x', opaque, pool)
+      assert.equal(other.webpLosslessPayload, 'NONE')
+      assert.equal(check(other, coverOptions).state, 'ALLOW')
+      assert.equal(pool.stats().cached, 1)
+    }
+  )
+})
+
 test('lossless verification requires actual pixel output and drains on cancellation', async () => {
   const path = file('cancel-lossless.webp')
   writeFileSync(path, lossless)

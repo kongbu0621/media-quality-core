@@ -305,6 +305,20 @@ test('a report-level diagnostic cannot contradict a complete or incomplete row',
   ]) fails(damaged, r => Object.assign(r.checkedStreams[0], patch), 'CONFLICTING_REPORT')
 })
 
+test('missing terminal evidence on a sibling requires a zero exit in both decode modes', async () => {
+  for (const mode of ['FULL', 'SAMPLE']) {
+    const item = await read('tracks.mp4', mode)
+    const { report, opts } = item
+    Object.assign(report, { status: 'INVALID', reason: 'DECODE_ERROR' })
+    Object.assign(report.checkedStreams[1], { status: 'INVALID', reason: 'DECODE_ERROR' })
+    Object.assign(report.checkedStreams[0], { status: 'INCOMPLETE', reason: 'NO_END_EVIDENCE' })
+    assert.equal(report.checkedStreams[0].exitCode, 0)
+    assert.equal(validateEvidence(report, opts).state, 'BLOCK')
+    for (const code of [1, null])
+      fails(item, r => { r.checkedStreams[0].exitCode = code }, 'CONFLICTING_REPORT')
+  }
+})
+
 test('a failed track permits partial coverage but completed siblings must match their decode mode', async () => {
   for (const mode of ['FULL', 'SAMPLE']) {
     const item = await read('tracks.mp4', mode)

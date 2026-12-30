@@ -4,7 +4,7 @@
 
 从本地媒体文件提取可复核的属性和完整性证据，让剪辑和发布工具复用检测结果。首轮覆盖视频、内含音轨与封面图片。
 
-0.1.0-alpha.9 支持本地媒体探测、抽样、逐流完整解码和离线证据验证。无运行时 npm 依赖。
+0.1.0-alpha.10 支持本地媒体探测、抽样、逐流完整解码和离线证据验证。无运行时 npm 依赖。
 
 ## 本地验证
 
@@ -12,7 +12,7 @@
 
 - 有损 WebP 的 FULL 检查还需要同一份 FFmpeg 支持 libvpx 的 VP8 解码、image2pipe 和 subfile。
 - 无损 WebP（VP8L）和带压缩透明层（ALPH）的 WebP 在 FULL 检查时需要支持 WebP 的 ImageMagick，默认命令为 `magick`。库调用可通过 `options.magick` 指定可信可执行文件路径。完整测试套件也需要此工具。视频、PNG、JPEG 和不含无损数据的 WebP 无此要求。
-- 无法取得工具版本时报告 `WEBP_DECODER_UNAVAILABLE`，独立解码无法确认单帧和尺寸时报告 `WEBP_LOSSLESS_UNVERIFIED`。两种情况均为未完成。带奇数长度 VP8L 或压缩透明层的 WebP 还会用 framehash 复核像素。
+- 需要 ImageMagick 但无法启动时报告 `WEBP_DECODER_UNAVAILABLE`，独立解码无法确认单帧和尺寸时报告 `WEBP_LOSSLESS_UNVERIFIED`。两种情况均为未完成。带奇数长度 VP8L 或压缩透明层的 WebP 还会用 framehash 复核像素。
 
 ```sh
 npm ci
@@ -118,6 +118,12 @@ if (result.state !== 'ALLOW') console.log(result.issues)
 ### alpha.5 损坏证据复核
 
 某轨解码失败时，其他轨可以尚未检查或未完成。已声明完成的轨仍须符合本次检测模式，音频不能带有画面尺寸。遇到矛盾时，`validateEvidence` 返回 `UNRESOLVED`，请重新检测。真实的部分解码失败仍可作为阻断依据。检查器标识、完整性版本及报告格式均沿用原值。
+
+### alpha.10 版本探测与解码证据
+
+检查工具版本时，必需工具无法启动返回 `TOOL_UNAVAILABLE`。探测超时返回 `TIMEOUT`，进程异常退出或版本不可识别返回 `TOOL_ERROR`，输出过量和管道故障分别返回 `OUTPUT_LIMIT` 和 `PIPE_ERROR`。这些结果均未完成，不能作为成功缓存。只有当前 WebP 的内容需要 ImageMagick 时，才使用该工具的探测结果。
+
+`NO_END_EVIDENCE` 表示工具正常退出，仍缺少完整结束依据。若该行的退出码为空或非零，整份报告存在矛盾，即使另一条流报告损坏也只能判为 `UNRESOLVED`。请重新检测原件。此次不改变报告格式或成功检测的摘要算法。
 
 ### alpha.9 快照清理失败
 

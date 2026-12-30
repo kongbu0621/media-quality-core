@@ -88,7 +88,7 @@ function completedDecode(stream: Stream, row: Coverage) {
 // Unsupported tracks were inventoried but never passed to the decoder.
 // Only a FULL decode can reach the post-decode checks in process.decode.
 const interrupted = new Set([
-  'TOOL_UNAVAILABLE', 'TIMEOUT', 'OUTPUT_LIMIT', 'PIPE_ERROR', 'TOOL_ERROR', 'NO_END_EVIDENCE',
+  'TOOL_UNAVAILABLE', 'TIMEOUT', 'OUTPUT_LIMIT', 'PIPE_ERROR', 'TOOL_ERROR',
 ])
 
 // Check the specific shortfall claimed by the producer. The last packet
@@ -126,6 +126,8 @@ export function decodeOutcome(stream: Stream, row: Coverage, report: Inspection)
   ) return null
   if (row.status === 'INVALID') return row.reason === 'DECODE_ERROR' ? 'INVALID' : null
   if (row.status !== 'INCOMPLETE') return null
+  // decode() checks for terminal evidence only after a clean tool exit.
+  if (row.reason === 'NO_END_EVIDENCE') return row.exitCode === 0 ? 'INCOMPLETE' : null
   return interrupted.has(row.reason) || fullFailure(stream, row, report) ? 'INCOMPLETE' : null
 }
 
