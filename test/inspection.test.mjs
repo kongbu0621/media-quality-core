@@ -277,6 +277,51 @@ test('completed scans and cache hits detach only their own abort listeners', asy
   assert.equal(pool.stats().runs, 1)
 })
 
+test('a close failure after the final byte prevents delivery and cache insertion', async () => {
+  const read = fs.createReadStream
+  for (const warm of [false, true])
+    for (const cancel of [false, true]) {
+      const pool = createInspector()
+      const controller = new AbortController()
+      if (warm) assert.deepEqual(await pool.inspect(ok), fixture)
+      let reads = 0, closed = false
+      try {
+        fs.createReadStream = (path, options) => {
+          if (path !== ok || ++reads !== 2) return read(path, options)
+          return read(path, {
+            ...options,
+            fs: {
+              open: fs.open,
+              read: fs.read,
+              close(fd, done) {
+                fs.close(fd, (error) => {
+                  closed = true
+                  if (cancel) controller.abort()
+                  done(error ?? Object.assign(Error('EIO ' + path), { code: 'EIO' }))
+                })
+              },
+            },
+          })
+        }
+        syncBuiltinESMExports()
+        const report = await pool.inspect(ok, {}, controller.signal)
+        assert.ok(closed)
+        assert.equal(report.status, cancel ? 'CANCELLED' : 'INCOMPLETE')
+        assert.equal(report.reason, cancel ? 'ABORTED' : 'READ_FAILED')
+        assert.deepEqual(report.checkedStreams, fixture.checkedStreams)
+        assert.equal(check(report).state, 'UNRESOLVED')
+        assert.ok(!JSON.stringify(report).includes(ok))
+        assert.equal(pool.stats().cached, warm ? 1 : 0)
+        assert.deepEqual(getEventListeners(controller.signal, 'abort'), [])
+      } finally {
+        fs.createReadStream = read
+        syncBuiltinESMExports()
+      }
+      assert.deepEqual(await pool.inspect(ok), fixture)
+      assert.equal(pool.stats().runs, warm ? 1 : 2)
+    }
+})
+
 // Simulate exhaustion of fs.rm's own retries. Remove the retained fixture
 // with the original function after restoring the Node builtins.
 async function cleanupFailure(run, failAt = 1) {

@@ -4,7 +4,7 @@ import { createReadStream, createWriteStream, type BigIntStats } from 'node:fs'
 import { lstat, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { pipeline } from 'node:stream/promises'
+import { finished, pipeline } from 'node:stream/promises'
 import {
   decimal,
   inspector,
@@ -59,11 +59,9 @@ async function readBytes(path: string, signal: AbortSignal, copy?: string) {
     digest.update(chunk)
   })
   if (copy) await pipeline(source, createWriteStream(copy, { flags: 'wx', mode: 0o600 }), { signal })
-  else
-    await new Promise<void>((resolve, reject) => {
-      source.once('end', resolve)
-      source.once('error', reject)
-    })
+  // EOF precedes descriptor close. A late close error must invalidate even
+  // a cache hit before we compare the final stamp and deliver the report.
+  else await finished(source, { cleanup: true })
   if (!Number.isSafeInteger(size)) throw Error('SIZE')
   // A stream can finish reading an old inode after a rename, or after an
   // already-read prefix was overwritten. Check the path around both reads.
