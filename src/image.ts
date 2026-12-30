@@ -190,9 +190,9 @@ async function imageBoundary(
   geometry: ImageGeometry
 ) {
   if (bytes < 12) return false
-  if (row.codec === 'mjpeg') return jpeg(file, bytes, signal, geometry)
   const input = await open(file, 'r')
   try {
+    if (row.codec === 'mjpeg') return await jpeg(input, bytes, signal, geometry)
     if (row.codec === 'webp') return await webp(input, row, bytes, signal, geometry.exif)
     return row.codec === 'png' && (await png(input, row, bytes, signal, geometry))
   } finally {

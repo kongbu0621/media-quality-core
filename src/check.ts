@@ -34,6 +34,20 @@ function webpVerified(r: Inspection) {
   return payload === 'NONE' || ((payload === 'VP8L' || payload === 'ALPH') && text(r.tools?.magick))
 }
 
+function bindingError(r: Inspection, c: Constraints) {
+  if (!record(r)) return 'report'
+  if (r.schema !== 'Inspection/v1') return 'schema'
+  if (!isHash(r.inputSha256)) return 'inputSha256'
+  if (r.byteLength === null || !index(r.byteLength)) return 'byteLength'
+  const { expected } = c
+  if (expected === undefined) return null
+  if (!record(expected)) return 'expected'
+  if (!isHash(expected.sha256)) return 'expected.sha256'
+  if (!index(expected.byteLength)) return 'expected.byteLength'
+  if (r.inputSha256 !== expected.sha256) return 'inputSha256'
+  return r.byteLength === expected.byteLength ? null : 'byteLength'
+}
+
 export function check(r: Inspection, c: Constraints = {}) {
   const issues: { path: string; code: string; state: 'BLOCK' | 'UNRESOLVED' }[] = []
   function issue(path: string, code: string, block = false) {
@@ -61,19 +75,12 @@ export function check(r: Inspection, c: Constraints = {}) {
   const rows = Array.isArray(r?.checkedStreams) ? r.checkedStreams : []
   const { complete, extra, unknown, missing, uncovered } = coverage(r, validIndices ? indices : undefined)
 
-  const bound =
-    record(r) &&
-    r.schema === 'Inspection/v1' &&
-    isHash(r.inputSha256) &&
-    r.byteLength !== null &&
-    index(r.byteLength) &&
-    (c.expected === undefined ||
-      (record(c.expected) && r.inputSha256 === c.expected.sha256 && r.byteLength === c.expected.byteLength))
-  if (!bound) issue('inputSha256', 'BINDING')
+  const binding = bindingError(r, c)
+  if (binding) issue(binding, 'BINDING')
   // A cancelled scan or failed final read never establishes that the file
   // still matches the snapshot. Preserve its observations as diagnostics.
   const usable =
-    bound && r.status !== 'CANCELLED' && !['ABORTED', 'INPUT_CHANGED', 'READ_FAILED'].includes(r.reason)
+    !binding && r.status !== 'CANCELLED' && !['ABORTED', 'INPUT_CHANGED', 'READ_FAILED'].includes(r.reason)
   if (r?.status !== 'COMPLETE' || r.mode !== 'FULL' || r.inventoryComplete !== true)
     issue(
       'status',

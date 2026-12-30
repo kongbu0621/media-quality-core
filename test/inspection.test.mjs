@@ -752,6 +752,55 @@ test('JPEG must end at the first actual EOI, ignoring marker bytes in a length-d
   }
 })
 
+test('JPEG snapshot cleanup waits for the parser handle, including close failures and cancellation', async () => {
+  const name = 'parser-close.jpg'
+  const data = still(name, 'mjpeg')
+  const { open, rm } = fs.promises
+  for (const outcome of ['fail', 'abort', 'success']) {
+    const pool = createInspector()
+    const controller = new AbortController()
+    const events = []
+    try {
+      fs.promises.open = async (...args) => {
+        const input = await open(...args)
+        if (!args[0].endsWith('snapshot')) return input
+        // A short first read leaves the EOI marker split across two chunks.
+        const read = input.read.bind(input)
+        input.read = (buf, offset, length, position) =>
+          read(buf, offset, Math.min(length, data.length - 1), position)
+        const close = input.close.bind(input)
+        input.close = async () => {
+          if (outcome === 'abort') controller.abort()
+          await close()
+          events.push('closed')
+          if (outcome === 'fail') throw Error('EIO ' + args[0])
+        }
+        return input
+      }
+      fs.promises.rm = (...args) => {
+        events.push('cleanup')
+        return rm(...args)
+      }
+      syncBuiltinESMExports()
+      const report = await pool.inspect(file(name), {}, controller.signal)
+      assert.deepEqual(events, ['closed', 'cleanup'])
+      assert.equal(report.checkedStreams[0]?.frames, 1)
+      assert.ok(!JSON.stringify(report).includes('media-inspect-'))
+      if (outcome === 'success') assert.equal(check(report, coverOptions).state, 'ALLOW')
+      else {
+        assert.equal(report.status, outcome === 'fail' ? 'INCOMPLETE' : 'CANCELLED')
+        assert.equal(report.reason, outcome === 'fail' ? 'INSPECTION_FAILED' : 'ABORTED')
+        assert.equal(check(report, coverOptions).state, 'UNRESOLVED')
+      }
+      assert.equal(pool.stats().cached, outcome === 'success' ? 1 : 0)
+    } finally {
+      fs.promises.open = open
+      fs.promises.rm = rm
+      syncBuiltinESMExports()
+    }
+  }
+})
+
 test('a weaker image check cannot stand in for the new one or become a video by changing format', async () => {
   for (const [ext, codec, legacy] of [
     ['jpg', 'mjpeg', 'JPEG_EOI'],

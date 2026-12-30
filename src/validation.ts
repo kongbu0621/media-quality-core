@@ -163,30 +163,30 @@ function damageObserved(r: Inspection) {
  * This cannot authenticate the producer or observe changes to the file.
  */
 export function validateEvidence(report: unknown, opts: EvidenceRequest): EvidenceResult {
-  if (
-    !data(opts) || !only(opts, 'role primary expected') ||
-    !['VIDEO', 'COVER'].includes(opts.role) || !index(opts.primary) ||
-    !only(opts.expected, 'sha256 byteLength configDigest toolchainDigest') ||
-    !isHash(opts.expected.sha256) || !positive(opts.expected.byteLength)
-  ) return unresolved('expected', 'BINDING')
+  if (!data(opts) || !only(opts, 'role primary expected')) return unresolved('expected', 'BINDING')
+  const { role, primary, expected } = opts
+  if (!['VIDEO', 'COVER'].includes(role)) return unresolved('role', 'BINDING')
+  if (!index(primary)) return unresolved('primary', 'BINDING')
+  if (!only(expected, 'sha256 byteLength configDigest toolchainDigest')) return unresolved('expected', 'BINDING')
+  if (!isHash(expected.sha256)) return unresolved('expected.sha256', 'BINDING')
+  if (!positive(expected.byteLength)) return unresolved('expected.byteLength', 'BINDING')
 
   let field = 'report'
   if (!data(report, 0, (name) => { field = name }))
     return unresolved(field, recheck.get(field) ?? 'INVALID_REPORT')
   const r = report as Inspection
   if (!known(r)) return unresolved('report', 'UNKNOWN_FIELD')
-  const { role, primary, expected } = opts
   const result = check(r, { role, primary, expected })
   if (result.state === 'UNRESOLVED') return { state: result.state, issues: result.issues }
   if (r.inspector !== inspector) return unresolved('inspector', 'INSPECTOR_RECHECK_REQUIRED')
   if (r.audioSignal !== 'UNKNOWN' || (r.containerDuration !== null && !seconds(r.containerDuration)))
     return unresolved('report', 'CONFLICTING_REPORT')
-  if (
-    !hasContext(r) || r.toolchainDigest === noTools || r.configDigest === noTools ||
-    r.tools.binding !== toolBinding(r) ||
-    (expected.configDigest !== undefined && expected.configDigest !== r.configDigest) ||
-    (expected.toolchainDigest !== undefined && expected.toolchainDigest !== r.toolchainDigest)
-  ) return unresolved('expected', 'CONTEXT_MISMATCH')
+  if (!hasContext(r)) return unresolved('report', 'CONTEXT_MISMATCH')
+  for (const key of ['configDigest', 'toolchainDigest'] as const) {
+    if (r[key] === noTools || (expected[key] !== undefined && expected[key] !== r[key]))
+      return unresolved(key, 'CONTEXT_MISMATCH')
+  }
+  if (r.tools.binding !== toolBinding(r)) return unresolved('tools.binding', 'CONTEXT_MISMATCH')
   if (result.state === 'BLOCK') {
     if (!damageObserved(r)) return unresolved('reason', 'CONFLICTING_REPORT')
     return { state: result.state, issues: result.issues }

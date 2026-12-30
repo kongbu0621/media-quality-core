@@ -105,6 +105,57 @@ test('binding is independent from claimed result, producer, config, tools and ro
     fails(png, (r) => { r.inspector = inspector }, 'INSPECTOR_RECHECK_REQUIRED')
 })
 
+test('binding failures identify the report field or the request value that failed', () => {
+  const { report, opts } = png
+  const issue = (path, code = 'BINDING') => ({ path, code, state: 'UNRESOLVED' })
+  for (const [path, value] of [
+    ['schema', 'Inspection/v2'], ['inputSha256', jpeg.report.inputSha256],
+    ['byteLength', report.byteLength + 1], ['byteLength', null]
+  ]) {
+    const changed = { ...report, [path]: value }
+    assert.deepEqual(check(changed, opts).issues[0], issue(path))
+    assert.deepEqual(validateEvidence(changed, opts).issues[0], issue(path))
+  }
+  for (const [field, value] of [['sha256', 'invalid'], ['byteLength', -1]]) {
+    const request = { ...opts, expected: { ...opts.expected, [field]: value } }
+    assert.deepEqual(check(report, request).issues, [issue('expected.' + field)])
+    assert.deepEqual(validateEvidence(report, request).issues, [issue('expected.' + field)])
+  }
+  for (const [field, value] of [['primary', -1], ['role', 'other']]) {
+    assert.deepEqual(validateEvidence(report, { ...opts, [field]: value }).issues, [issue(field)])
+  }
+  for (const field of ['configDigest', 'toolchainDigest']) {
+    const request = { ...opts, expected: { ...opts.expected, [field]: '0'.repeat(64) } }
+    assert.deepEqual(validateEvidence(report, request).issues, [issue(field, 'CONTEXT_MISMATCH')])
+  }
+  const unbound = structuredClone(report)
+  delete unbound.tools.binding
+  assert.deepEqual(validateEvidence(unbound, opts).issues, [issue('tools.binding', 'CONTEXT_MISMATCH')])
+  // A probe can identify a damaged empty file. Delivery still requires non-empty bytes.
+  const empty = {
+    ...report, byteLength: 0, inputSha256: createHash('sha256').digest('hex'),
+    status: 'INVALID', reason: 'PROBE_ERROR', inventoryComplete: false, streamInventory: [], checkedStreams: []
+  }
+  const request = { ...opts, expected: { sha256: empty.inputSha256, byteLength: 0 } }
+  assert.equal(check(empty, request).state, 'BLOCK')
+  assert.deepEqual(validateEvidence(empty, request).issues, [issue('expected.byteLength')])
+})
+
+test('request diagnostics never read accessors or proxies before checking plain data', () => {
+  const { report, opts } = png
+  let reads = 0
+  for (const request of [
+    { ...opts, get primary() { reads++; return 0 } },
+    { ...opts, expected: { ...opts.expected, get byteLength() { reads++; return 1 } } },
+    new Proxy(opts, { get() { reads++ } })
+  ]) {
+    const result = validateEvidence(report, request)
+    assert.equal(result.state, 'UNRESOLVED')
+    assert.equal(result.issues[0].code, 'BINDING')
+  }
+  assert.equal(reads, 0)
+})
+
 test('invalid, partial and cancelled reports cannot supply current delivery facts', () => {
   const { report, opts } = png
   const invalid = { ...report, status: 'INVALID', reason: 'DECODE' }
