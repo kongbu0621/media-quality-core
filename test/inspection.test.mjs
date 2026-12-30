@@ -4,7 +4,7 @@ import { crc32, deflateSync } from 'node:zlib'
 import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
-import { getEventListeners } from 'node:events'
+import { EventEmitter, getEventListeners } from 'node:events'
 import childProcess, { execFileSync, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
@@ -1111,6 +1111,66 @@ test('a stalled version probe reports timeout without starting an inspection', a
       assert.deepEqual(pool.stats(), { runs: 0, active: 0, cached: 0, subscribers: 0 })
     }
   )
+})
+
+test('a synchronous spawn failure preserves the other tool version and permits a retry', async () => {
+  const pool = createInspector()
+  await withStage(
+    (binary, args) => binary === 'ffprobe' && args.includes('-version'),
+    () => { throw Object.assign(Error('invalid path ' + ok), { code: 'ENAMETOOLONG' }) },
+    async () => {
+      const report = await pool.inspect(ok)
+      assert.equal(report.status, 'INCOMPLETE')
+      assert.equal(report.reason, 'TOOL_UNAVAILABLE')
+      assert.equal(report.tools.ffprobe, null)
+      assert.equal(report.tools.ffmpeg, fixture.tools.ffmpeg)
+      assert.ok(!JSON.stringify(report).includes(ok))
+      assert.deepEqual(pool.stats(), { runs: 0, active: 0, cached: 0, subscribers: 0 })
+    }
+  )
+  assert.deepEqual(await pool.inspect(ok), fixture)
+})
+
+test('a failed spawn without pipes waits for close and leaves no abort listener or exit code', async () => {
+  const real = childProcess.spawn
+  const pool = createInspector()
+  const { signal } = new AbortController()
+  const observer = () => {}
+  signal.addEventListener('abort', observer)
+  let closed = 0
+  try {
+    for (const version of [true, false]) {
+      childProcess.spawn = (binary, args, options) => {
+        if (binary !== 'ffmpeg' || args.includes('-version') !== version) return real(binary, args, options)
+        // With EMFILE Node can return a ChildProcess without a PID or stdio.
+        const child = new EventEmitter()
+        process.nextTick(() => {
+          child.emit('error', Object.assign(Error('too many open files'), { code: 'EMFILE' }))
+          setImmediate(() => {
+            closed++
+            child.emit('close', -24)
+          })
+        })
+        return child
+      }
+      syncBuiltinESMExports()
+      const report = await pool.inspect(ok, {}, signal)
+      assert.equal(report.reason, 'TOOL_UNAVAILABLE')
+      assert.equal(report.status, 'INCOMPLETE')
+      assert.equal(closed, version ? 1 : 3)
+      assert.deepEqual(getEventListeners(signal, 'abort'), [observer])
+      assert.equal(report.checkedStreams.length, version ? 0 : 2)
+      for (const row of report.checkedStreams) {
+        assert.equal(row.reason, 'TOOL_UNAVAILABLE')
+        assert.equal(row.exitCode, null)
+      }
+      assert.equal(pool.stats().cached, 0)
+    }
+  } finally {
+    childProcess.spawn = real
+    syncBuiltinESMExports()
+  }
+  assert.deepEqual(await pool.inspect(ok), fixture)
 })
 
 test('required tool version checks retain failure reasons and the other tool identity', async () => {

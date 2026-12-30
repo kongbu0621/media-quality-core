@@ -36,7 +36,23 @@ export async function run(
     error = '',
     failure = ''
   if (signal.aborted) return { out, error, progressEnded: false, failure: 'ABORTED', code: null }
-  const child = spawn(binary, args, { stdio: ['ignore', 'pipe', 'pipe', 'pipe'], windowsHide: true })
+  const unavailable = { out, error, progressEnded: false, failure: 'TOOL_UNAVAILABLE', code: null }
+  let child: ReturnType<typeof spawn>
+  try {
+    child = spawn(binary, args, { stdio: ['ignore', 'pipe', 'pipe', 'pipe'], windowsHide: true })
+  } catch {
+    return unavailable
+  }
+  child.once('error', () => {
+    failure ||= 'TOOL_UNAVAILABLE'
+  })
+  const closed = new Promise<number | null>((resolve) => child.once('close', resolve))
+  // EMFILE can leave even stdio uninitialised. Drain the failed start
+  // without installing a timeout or reporting a system error as an exit code.
+  if (child.pid === undefined) {
+    await closed
+    return unavailable
+  }
   function stop(why: string) {
     if (failure) return
     failure = why
@@ -45,9 +61,6 @@ export async function run(
   const timer = setTimeout(() => stop('TIMEOUT'), timeout)
   // Another observer of a caller-owned signal may stop event propagation.
   const listener = addAbortListener(signal, () => stop('ABORTED'))
-  child.once('error', () => {
-    failure ||= 'TOOL_UNAVAILABLE'
-  })
   child.stdout!.setEncoding('utf8').on('data', (text: string) => {
     if (failure) return
     out += text
@@ -71,7 +84,7 @@ export async function run(
     pipe.setEncoding('utf8').on('data', (text: string) => progress.write(text))
   for (const pipe of child.stdio) pipe?.on('error', () => stop('PIPE_ERROR'))
   try {
-    const code = await new Promise<number | null>((resolve) => child.once('close', resolve))
+    const code = await closed
     return { out, error, progressEnded: progress.ended, failure, code }
   } finally {
     clearTimeout(timer)
